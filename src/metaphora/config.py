@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -33,7 +33,14 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/data")
     log_level: str = "INFO"
     ui_password: SecretStr | None = Field(
-        default=None, description="If set, the UI and API ask for this password (user 'metaphora')."
+        default=None, description="Legacy Basic-auth password (superseded by DB users)."
+    )
+    secret_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Key for encrypting stored UI credentials and TOTP seeds. If unset, one is "
+            "generated into the data directory."
+        ),
     )
 
     # Plugins
@@ -126,6 +133,22 @@ class Settings(BaseSettings):
     lidarr_root_folder: str | None = None
     lidarr_quality_profile_id: int | None = None
     lidarr_metadata_profile_id: int | None = None
+
+    @field_validator(
+        "ui_password",
+        "secret_key",
+        "spotify_client_id",
+        "spotify_redirect_uri",
+        "navidrome_url",
+        "navidrome_user",
+        "navidrome_password",
+        mode="before",
+    )
+    @classmethod
+    def _blank_to_none(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("base_url", "navidrome_url", "lidarr_url")
     @classmethod

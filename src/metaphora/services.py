@@ -16,13 +16,16 @@ from metaphora.acquire.inbox import InboxImporter
 from metaphora.acquire.lidarr import LidarrClient
 from metaphora.acquire.tags import FileTags
 from metaphora.config import Settings
+from metaphora.core.auth import AuthService
 from metaphora.core.http import new_client
 from metaphora.core.matching import MatcherConfig, artist_keys, clean_title
 from metaphora.core.plugins import PluginContext, Source, Target, load_source, load_target
 from metaphora.core.schedule import Scheduler
+from metaphora.core.settings_store import SettingsStore, env_defaults
 from metaphora.core.sync import AlreadyRunning, SyncEngine
 from metaphora.db.engine import Database, DbKeyValueStore, migrate
 from metaphora.db.tables import Run
+from metaphora.security import SecretBox, resolve_secret_key
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +35,10 @@ class Services:
         self.settings = settings
         self.db: Database
         self.http: httpx.AsyncClient
+        self.auth: AuthService
+        self.settings_store: SettingsStore
+        self.secret_key_source = "file"
+        self._env_defaults: dict[str, str] = {}
         self.source: Source | None = None
         self.target: Target | None = None
         self.engine: SyncEngine | None = None
@@ -47,31 +54,26 @@ class Services:
         await asyncio.to_thread(migrate, s.db_path)
         self.db = Database(s.db_path)
         self.http = new_client()
-        ctx = PluginContext(s, self.http, DbKeyValueStore(self.db, prefix="plugin:"))
-        self.source = load_source(ctx)
-        self.target = load_target(ctx)
-        if self.source is None:
-            log.warning("Source %r is not configured.", s.source)
-        if self.target is None:
-            log.warning("Target %r is not configured.", s.target)
-        if self.source and self.target:
-            self.engine = SyncEngine(
-                self.db,
-                self.source,
-                self.target,
-                playlist_prefix=s.navidrome_playlist_prefix,
-                matcher_config=MatcherConfig(fuzzy_min_score=s.fuzzy_min_score),
-            )
-            self.scheduler = Scheduler(
-                DbKeyValueStore(self.db, prefix="app:"),
-                s.default_schedule(),
-                self._scheduled_sync,
-                self._last_started,
-            )
-            await self.scheduler.load()
-            self._tasks.append(asyncio.create_task(self.scheduler.run_forever(), name="scheduler"))
-            if s.sync_on_start:
-                self._tasks.append(asyncio.create_task(self._startup_sync(), name="startup-sync"))
+        self._env_defaults = env_defaults(s)
+        key_text, self.secret_key_source = resolve_secret_key(
+            s.secret_key.get_secret_value() if s.secret_key else None, s.data_dir
+        )
+        box = SecretBox(key_text)
+        self.settings_store = SettingsStore(self.db, box, self._env_defaults)
+        await self.settings_store.apply(s)
+        self.auth = AuthService(self.db, box)
+        await self.auth.ensure_setup_token()
+        self._load_plugins()
+        self.scheduler = Scheduler(
+            DbKeyValueStore(self.db, prefix="app:"),
+            s.default_schedule(),
+            self._scheduled_sync,
+            self._last_started,
+        )
+        await self.scheduler.load()
+        self._tasks.append(asyncio.create_task(self.scheduler.run_forever(), name="scheduler"))
+        if s.sync_on_start:
+            self._tasks.append(asyncio.create_task(self._startup_sync(), name="startup-sync"))
         if s.import_enabled:
             assert s.inbox_dir and s.library_dir
             self.importer = InboxImporter(
@@ -100,6 +102,33 @@ class Services:
         if s.download_enabled and s.inbox_dir is not None:
             self.downloader = Downloader(self.db, s)
             await self.downloader.start()
+
+    def _load_plugins(self) -> None:
+        s = self.settings
+        ctx = PluginContext(s, self.http, DbKeyValueStore(self.db, prefix="plugin:"))
+        self.source = load_source(ctx)
+        self.target = load_target(ctx)
+        if self.source is None:
+            log.warning("Source %r is not configured.", s.source)
+        if self.target is None:
+            log.warning("Target %r is not configured.", s.target)
+        if self.source and self.target:
+            self.engine = SyncEngine(
+                self.db,
+                self.source,
+                self.target,
+                playlist_prefix=s.navidrome_playlist_prefix,
+                matcher_config=MatcherConfig(fuzzy_min_score=s.fuzzy_min_score),
+            )
+        else:
+            self.engine = None
+        if self.importer is not None:
+            self.importer.dedup = self._navidrome_dedup()
+
+    async def reload_settings(self) -> None:
+        """Re-apply DB overrides over env defaults and reload plugins without a restart."""
+        await self.settings_store.apply(self.settings)
+        self._load_plugins()
 
     async def stop(self) -> None:
         if self.importer:

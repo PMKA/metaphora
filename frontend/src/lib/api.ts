@@ -123,6 +123,47 @@ export type DownloadSettings = {
   qualities: string[];
 };
 
+export type AuthState = {
+  needs_setup: boolean;
+  authenticated: boolean;
+  pending_totp: boolean;
+  username: string | null;
+  csrf_token: string | null;
+  enrolled: boolean;
+};
+
+export type SetupResult = {
+  next: "totp";
+  csrf_token: string;
+  totp_secret: string;
+  otpauth_uri: string;
+};
+
+export type TotpSecret = { username: string; totp_secret: string; otpauth_uri: string };
+
+export type TotpResult = {
+  csrf_token: string;
+  username: string;
+  recovery_codes: string[] | null;
+  recovery_codes_left: number;
+};
+
+export type AccountInfo = { username: string; recovery_codes_left: number; created_at: string };
+
+export type UiSettings = {
+  spotify_client_id: string | null;
+  navidrome_url: string | null;
+  navidrome_user: string | null;
+  navidrome_password_set: boolean;
+  secret_key_source: string;
+};
+
+let csrfToken: string | null = null;
+
+export function setCsrfToken(token: string | null) {
+  csrfToken = token;
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -130,9 +171,13 @@ export class ApiError extends Error {
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (method !== "GET" && method !== "HEAD" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
   const res = await fetch(`/api${path}`, {
     method,
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!res.ok) {
@@ -149,6 +194,47 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 }
 
 export const api = {
+  authState: async () => {
+    const state = await call<AuthState>("GET", "/auth/state");
+    setCsrfToken(state.csrf_token);
+    return state;
+  },
+  setup: async (body: { token: string; username: string; password: string }) => {
+    const result = await call<SetupResult>("POST", "/auth/setup", body);
+    setCsrfToken(result.csrf_token);
+    return result;
+  },
+  setupTotpSecret: () => call<TotpSecret>("GET", "/auth/setup/totp-secret"),
+  login: async (body: { username: string; password: string }) => {
+    const result = await call<{ next: "totp"; csrf_token: string }>("POST", "/auth/login", body);
+    setCsrfToken(result.csrf_token);
+    return result;
+  },
+  loginTotp: async (code: string) => {
+    const result = await call<TotpResult>("POST", "/auth/login/totp", { code });
+    setCsrfToken(result.csrf_token);
+    return result;
+  },
+  logout: async () => {
+    await call<void>("POST", "/auth/logout");
+    setCsrfToken(null);
+  },
+  account: () => call<AccountInfo>("GET", "/account"),
+  changePassword: (current_password: string, new_password: string) =>
+    call<void>("POST", "/account/password", { current_password, new_password }),
+  resetTotp: (password: string) =>
+    call<TotpSecret>("POST", "/account/totp/reset", { password }),
+  confirmTotp: (code: string) =>
+    call<{ recovery_codes: string[] }>("POST", "/account/totp/confirm", { code }),
+  regenerateRecoveryCodes: (password: string) =>
+    call<{ recovery_codes: string[] }>("POST", "/account/recovery-codes", { password }),
+  settings: () => call<UiSettings>("GET", "/settings"),
+  saveSettings: (body: {
+    spotify_client_id?: string;
+    navidrome_url?: string;
+    navidrome_user?: string;
+    navidrome_password?: string;
+  }) => call<UiSettings>("PUT", "/settings", body),
   status: () => call<Status>("GET", "/status"),
   playlists: () => call<Playlist[]>("GET", "/playlists"),
   refreshPlaylists: () => call<Playlist[]>("POST", "/playlists/refresh"),

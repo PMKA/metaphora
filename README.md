@@ -28,6 +28,12 @@ It's a single small container with a web UI, a SQLite database and no other serv
 
 Metaphora can also download missing tracks from Spotify itself (bundled spotify-lossless binary, FLAC or lower tiers via the quality selector on the Missing tab) and drop them into the import inbox, where they are tagged, filed and slotted into their playlists automatically.
 
+## Sign-in and first-run setup
+
+On first start the log prints a one-time, short-lived setup token (only while no user exists). Open the UI, enter that token and create the admin account, enrol an authenticator app (TOTP, 6 digits / 30 s), and save the recovery codes shown once. After that, sign-in is password + TOTP, with a session cookie, CSRF protection and logout on the Account tab; there is no HTTP Basic auth any more. The Account tab also changes the password and resets the authenticator or recovery codes.
+
+Spotify and Navidrome credentials can be entered in the Setup tab (stored in the database, secrets encrypted with `METAPHORA_SECRET_KEY`); environment variables still work as a default. Blank env values are ignored. If the key is lost, stored credentials simply need re-entering; the library and database are untouched.
+
 ## Quick start
 
 You need Docker, a recent Navidrome server (tested with 0.65) and a Spotify account.
@@ -85,7 +91,7 @@ All settings are environment variables with the `METAPHORA_` prefix (or lines in
 | `IMPORT_SETTLE_SECONDS` | `20` | How long a file must stop changing before import |
 | `IMPORT_DELETE_DUPLICATES` | `false` | Delete inbox files already in the library (otherwise parked in `_duplicates`) |
 | `STORE_LINKS` | Qobuz, Bandcamp, 7digital | JSON object of name to URL template with `{query}` |
-| `UI_PASSWORD` | | Ask for a password (basic auth) |
+| `SECRET_KEY` | generated in `/data/secret.key` | Encrypts UI-managed credentials and TOTP seeds; losing it only means re-entering credentials |
 | `LIDARR_URL` / `LIDARR_API_KEY` / `LIDARR_ROOT_FOLDER` | | Optional Lidarr hand-off |
 | `DATA_DIR` | `/data` | Database location |
 

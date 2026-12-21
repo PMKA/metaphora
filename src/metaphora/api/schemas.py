@@ -182,3 +182,86 @@ class LibraryHit(BaseModel):
     id: str
     label: str
     duration: int | None
+
+
+class AuthState(BaseModel):
+    needs_setup: bool
+    authenticated: bool
+    pending_totp: bool = False
+    username: str | None = None
+    csrf_token: str | None = None
+    enrolled: bool = False
+
+
+class SetupIn(BaseModel):
+    token: str
+    username: str
+    password: str
+
+
+class SetupOut(BaseModel):
+    next: Literal["totp"] = "totp"
+    csrf_token: str
+    totp_secret: str
+    otpauth_uri: str
+
+
+class TotpSecretOut(BaseModel):
+    username: str
+    totp_secret: str
+    otpauth_uri: str
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class LoginOut(BaseModel):
+    next: Literal["totp"] = "totp"
+    csrf_token: str
+
+
+class TotpIn(BaseModel):
+    code: str
+
+
+class TotpOut(BaseModel):
+    csrf_token: str
+    username: str
+    recovery_codes: list[str] | None = None
+    recovery_codes_left: int
+
+
+class AccountOut(BaseModel):
+    username: str
+    recovery_codes_left: int
+    created_at: datetime
+
+
+class PasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class PasswordOnlyIn(BaseModel):
+    password: str
+
+
+class RecoveryCodesOut(BaseModel):
+    recovery_codes: list[str]
+
+
+class SettingsOut(BaseModel):
+    spotify_client_id: str | None
+    navidrome_url: str | None
+    navidrome_user: str | None
+    navidrome_password_set: bool
+    secret_key_source: str
+
+
+class SettingsIn(BaseModel):
+    spotify_client_id: str | None = None
+    navidrome_url: str | None = None
+    navidrome_user: str | None = None
+    navidrome_password: str | None = None

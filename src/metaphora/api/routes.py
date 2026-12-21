@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from typing import Annotated
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
 
 from metaphora import __version__
@@ -14,10 +15,18 @@ from metaphora.acquire.download import Downloader
 from metaphora.acquire.lidarr import LidarrError
 from metaphora.acquire.links import store_links
 from metaphora.api import schemas as S
+from metaphora.api.session import (
+    clear_session_cookie,
+    cookie_token,
+    is_secure,
+    set_session_cookie,
+)
+from metaphora.core.auth import PENDING_MINUTES, SESSION_DAYS
 from metaphora.core.http import HttpError
 from metaphora.core.models import SourceTrack
 from metaphora.core.schedule import Schedule, ScheduleError, Scheduler
-from metaphora.db.tables import Import, Override, Playlist, PlaylistTrack, Run, Track
+from metaphora.db.tables import Import, Override, Playlist, PlaylistTrack, Run, Track, User
+from metaphora.security import totp_uri
 from metaphora.services import Services
 from metaphora.sources.spotify import NotConnected, SpotifySource
 
@@ -529,3 +538,253 @@ async def put_download_settings(body: S.DownloadSettingsIn, svc: Svc) -> S.Downl
     if body.auto is not None:
         await dl.set_auto(body.auto)
     return await download_settings(svc)
+
+
+# -- Browser auth: setup, login, TOTP ------------------------------------------
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+def _throttle_key(request: Request, username: str) -> str:
+    return f"{_client_ip(request)}:{username.strip().casefold()}"
+
+
+async def _user_from_session(svc: Services, user_id: int) -> User | None:
+    async with svc.db.session() as s:
+        return await s.get(User, user_id)
+
+
+@router.get("/auth/state", response_model=S.AuthState)
+async def auth_state(request: Request, svc: Svc) -> S.AuthState:
+    has_users = await svc.auth.has_users()
+    session = await svc.auth.get_session(cookie_token(request))
+    if session is not None:
+        user = await _user_from_session(svc, session.user_id)
+        if user is not None:
+            if session.pending:
+                return S.AuthState(
+                    needs_setup=False,
+                    authenticated=False,
+                    pending_totp=True,
+                    username=user.username,
+                    csrf_token=session.csrf_token,
+                    enrolled=bool(user.recovery_codes),
+                )
+            return S.AuthState(
+                needs_setup=False,
+                authenticated=True,
+                username=user.username,
+                csrf_token=session.csrf_token,
+                enrolled=bool(user.recovery_codes),
+            )
+    return S.AuthState(needs_setup=not has_users, authenticated=False)
+
+
+@router.post("/auth/setup", response_model=S.SetupOut)
+async def auth_setup(request: Request, response: Response, body: S.SetupIn, svc: Svc) -> S.SetupOut:
+    if await svc.auth.has_users():
+        raise HTTPException(400, "Setup has already been completed. Sign in instead.")
+    try:
+        user, secret = await svc.auth.setup(body.token, body.username, body.password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    token, session = await svc.auth.create_session(user.id, pending=True)
+    set_session_cookie(response, token, PENDING_MINUTES * 60, is_secure(request))
+    return S.SetupOut(
+        csrf_token=session.csrf_token,
+        totp_secret=secret,
+        otpauth_uri=totp_uri(user.username, secret),
+    )
+
+
+@router.get("/auth/setup/totp-secret", response_model=S.TotpSecretOut)
+async def auth_setup_totp_secret(request: Request, svc: Svc) -> S.TotpSecretOut:
+    session = await svc.auth.get_session(cookie_token(request))
+    if session is None or not session.pending:
+        raise HTTPException(401, "Sign in again")
+    csrf = request.headers.get("X-CSRF-Token", "")
+    if not csrf or not secrets.compare_digest(csrf, session.csrf_token):
+        raise HTTPException(403, "Bad CSRF token")
+    user = await _user_from_session(svc, session.user_id)
+    if user is None:
+        raise HTTPException(401, "Sign in again")
+    if user.recovery_codes:
+        raise HTTPException(400, "Enrolment is already complete")
+    secret = svc.auth.user_totp_secret(user)
+    if secret is None:
+        raise HTTPException(400, "TOTP secret is unreadable; reset the user")
+    return S.TotpSecretOut(
+        username=user.username, totp_secret=secret, otpauth_uri=totp_uri(user.username, secret)
+    )
+
+
+@router.post("/auth/login", response_model=S.LoginOut)
+async def auth_login(request: Request, response: Response, body: S.LoginIn, svc: Svc) -> S.LoginOut:
+    if not await svc.auth.has_users():
+        raise HTTPException(400, "No user yet. Use the first-run setup token.")
+    key = _throttle_key(request, body.username)
+    user = await svc.auth.authenticate_password(body.username, body.password)
+    if user is None:
+        await svc.auth.failed_attempt(key)
+        raise HTTPException(401, "Wrong username or password")
+    svc.auth.clear_failures(key)
+    old = cookie_token(request)
+    if old:
+        await svc.auth.delete_session(old)
+    token, session = await svc.auth.create_session(user.id, pending=True)
+    set_session_cookie(response, token, PENDING_MINUTES * 60, is_secure(request))
+    return S.LoginOut(csrf_token=session.csrf_token)
+
+
+@router.post("/auth/login/totp", response_model=S.TotpOut)
+async def auth_login_totp(
+    request: Request, response: Response, body: S.TotpIn, svc: Svc
+) -> S.TotpOut:
+    current = cookie_token(request)
+    session = await svc.auth.get_session(current)
+    if session is None or not session.pending or current is None:
+        raise HTTPException(401, "Sign in again")
+    csrf = request.headers.get("X-CSRF-Token", "")
+    if not csrf or not secrets.compare_digest(csrf, session.csrf_token):
+        raise HTTPException(403, "Bad CSRF token")
+    user = await _user_from_session(svc, session.user_id)
+    if user is None:
+        raise HTTPException(401, "Sign in again")
+    key = _throttle_key(request, user.username)
+    ok, codes = await svc.auth.confirm_second_factor(user, body.code)
+    if not ok:
+        await svc.auth.failed_attempt(key)
+        raise HTTPException(401, "Invalid authentication code")
+    svc.auth.clear_failures(key)
+    fresh_user = await _user_from_session(svc, user.id) or user
+    token, new_session = await svc.auth.rotate_session(current, user.id, pending=False)
+    set_session_cookie(response, token, SESSION_DAYS * 86400, is_secure(request))
+    return S.TotpOut(
+        csrf_token=new_session.csrf_token,
+        username=user.username,
+        recovery_codes=codes,
+        recovery_codes_left=len(fresh_user.recovery_codes or []),
+    )
+
+
+@router.post("/auth/logout", status_code=204)
+async def auth_logout(request: Request, svc: Svc) -> Response:
+    await svc.auth.delete_session(cookie_token(request))
+    out = Response(status_code=204)
+    clear_session_cookie(out, is_secure(request))
+    return out
+
+
+# -- Account -------------------------------------------------------------------
+
+
+async def _current_user(request: Request, svc: Svc) -> User:
+    session = getattr(request.state, "session", None)
+    if session is None:
+        raise HTTPException(401, "Sign in")
+    user = await _user_from_session(svc, int(session.user_id))
+    if user is None:
+        raise HTTPException(401, "Sign in")
+    return user
+
+
+@router.get("/account", response_model=S.AccountOut)
+async def account(request: Request, svc: Svc) -> S.AccountOut:
+    user = await _current_user(request, svc)
+    return S.AccountOut(
+        username=user.username,
+        recovery_codes_left=len(user.recovery_codes or []),
+        created_at=user.created_at,
+    )
+
+
+@router.post("/account/password", status_code=204)
+async def account_password(request: Request, body: S.PasswordIn, svc: Svc) -> Response:
+    user = await _current_user(request, svc)
+    key = _throttle_key(request, user.username)
+    try:
+        ok = await svc.auth.change_password(user, body.current_password, body.new_password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not ok:
+        await svc.auth.failed_attempt(key)
+        raise HTTPException(400, "Current password is wrong")
+    svc.auth.clear_failures(key)
+    keep = getattr(request.state, "session_token", "")
+    if keep:
+        await svc.auth.delete_other_sessions(user.id, keep)
+    return Response(status_code=204)
+
+
+@router.post("/account/totp/reset", response_model=S.TotpSecretOut)
+async def account_totp_reset(request: Request, body: S.PasswordOnlyIn, svc: Svc) -> S.TotpSecretOut:
+    user = await _current_user(request, svc)
+    secret = await svc.auth.reset_totp(user, body.password)
+    if secret is None:
+        await svc.auth.failed_attempt(_throttle_key(request, user.username))
+        raise HTTPException(400, "Password is wrong")
+    return S.TotpSecretOut(
+        username=user.username, totp_secret=secret, otpauth_uri=totp_uri(user.username, secret)
+    )
+
+
+@router.post("/account/totp/confirm", response_model=S.RecoveryCodesOut)
+async def account_totp_confirm(request: Request, body: S.TotpIn, svc: Svc) -> S.RecoveryCodesOut:
+    user = await _current_user(request, svc)
+    codes = await svc.auth.confirm_totp_setup(user, body.code)
+    if codes is None:
+        await svc.auth.failed_attempt(_throttle_key(request, user.username))
+        raise HTTPException(400, "Invalid authentication code")
+    svc.auth.clear_failures(_throttle_key(request, user.username))
+    return S.RecoveryCodesOut(recovery_codes=codes)
+
+
+@router.post("/account/recovery-codes", response_model=S.RecoveryCodesOut)
+async def account_recovery_codes(
+    request: Request, body: S.PasswordOnlyIn, svc: Svc
+) -> S.RecoveryCodesOut:
+    user = await _current_user(request, svc)
+    codes = await svc.auth.regenerate_recovery_codes(user, body.password)
+    if codes is None:
+        await svc.auth.failed_attempt(_throttle_key(request, user.username))
+        raise HTTPException(400, "Password is wrong")
+    return S.RecoveryCodesOut(recovery_codes=codes)
+
+
+# -- UI-managed settings -------------------------------------------------------
+
+
+def _settings_out(svc: Services) -> S.SettingsOut:
+    s = svc.settings
+    return S.SettingsOut(
+        spotify_client_id=s.spotify_client_id,
+        navidrome_url=s.navidrome_url,
+        navidrome_user=s.navidrome_user,
+        navidrome_password_set=bool(s.navidrome_password),
+        secret_key_source=svc.secret_key_source,
+    )
+
+
+@router.get("/settings", response_model=S.SettingsOut)
+async def get_settings(svc: Svc) -> S.SettingsOut:
+    return _settings_out(svc)
+
+
+@router.put("/settings", response_model=S.SettingsOut)
+async def put_settings(body: S.SettingsIn, svc: Svc) -> S.SettingsOut:
+    data = body.model_dump(exclude_unset=True)
+    for key, raw in data.items():
+        if raw is None:
+            continue
+        assert isinstance(raw, str)
+        value = raw if key == "navidrome_password" else raw.strip()
+        if key != "navidrome_password" and not value:
+            value = ""
+        await svc.settings_store.set(key, value)
+    await svc.reload_settings()
+    return _settings_out(svc)

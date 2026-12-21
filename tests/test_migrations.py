@@ -27,6 +27,14 @@ def _columns(db_path: Path) -> set[str]:
         con.close()
 
 
+def _tables(db_path: Path) -> set[str]:
+    con = sqlite3.connect(db_path)
+    try:
+        return {str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        con.close()
+
+
 def test_migration_0003_adds_track_enrichment_columns(tmp_path: Path) -> None:
     db_path = tmp_path / "old.db"
     cfg = _config(db_path)
@@ -47,6 +55,7 @@ def test_migration_0003_adds_track_enrichment_columns(tmp_path: Path) -> None:
 
     command.upgrade(cfg, "head")
     assert _columns(db_path) >= NEW_COLUMNS
+    assert {"users", "sessions", "settings"} <= _tables(db_path)
     con = sqlite3.connect(db_path)
     try:
         row = con.execute(
@@ -59,3 +68,4 @@ def test_migration_0003_adds_track_enrichment_columns(tmp_path: Path) -> None:
 
     command.downgrade(cfg, "0002")
     assert not NEW_COLUMNS & _columns(db_path)
+    assert not {"users", "sessions", "settings"} & _tables(db_path)
