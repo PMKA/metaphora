@@ -13,6 +13,7 @@ import contextlib
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from sqlalchemy import select
@@ -24,7 +25,28 @@ from metaphora.db.tables import Download, Track, utcnow
 log = logging.getLogger(__name__)
 
 QUALITIES = ("best", "flac", "ogg320", "ogg160", "aac")
-DEFAULT_BIN = Path(__file__).resolve().parents[3] / "bin" / "spotify-lossless"
+BIN_NAME = "spotify-lossless"
+
+
+def default_bin_path(module_file: Path | None = None, prefix: Path | None = None) -> Path:
+    """Find the bundled binary in both editable checkouts and non-editable installs."""
+    module_file = Path(__file__).resolve() if module_file is None else module_file
+    prefix = Path(sys.prefix) if prefix is None else prefix
+    packaged = prefix.parent / "bin" / BIN_NAME  # e.g. /app/bin in the image
+    checkout = (
+        module_file.parents[3] / "bin" / BIN_NAME if len(module_file.parents) > 3 else packaged
+    )
+    if packaged.is_file():
+        return packaged
+    if checkout.is_file():
+        return checkout
+    parts = module_file.parts
+    if "site-packages" in parts or "dist-packages" in parts:
+        return packaged
+    return checkout
+
+
+DEFAULT_BIN = default_bin_path()
 
 
 class Downloader:

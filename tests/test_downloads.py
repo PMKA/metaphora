@@ -144,3 +144,20 @@ async def test_failed_binary_marks_job_failed(db: Database, tmp_path: Path) -> N
     job = await wait_for(db, "t1", "failed")
     assert "no credentials" in job.error
     await dl.stop()
+
+
+def test_default_bin_path_in_non_editable_install(tmp_path: Path) -> None:
+    from metaphora.acquire.download import BIN_NAME, default_bin_path
+
+    packaged = Path("/app/.venv/lib/python3.13/site-packages/metaphora/acquire/download.py")
+    assert default_bin_path(packaged, Path("/app/.venv")) == Path("/app/bin") / BIN_NAME
+
+    checkout = Path("/tmp/repo/src/metaphora/acquire/download.py")
+    assert default_bin_path(checkout, Path("/tmp/repo/.venv")) == Path("/tmp/repo/bin") / BIN_NAME
+
+    # An existing packaged file wins over the checkout layout.
+    bin_dir = tmp_path / "app" / "bin"
+    bin_dir.mkdir(parents=True)
+    binary = bin_dir / BIN_NAME
+    binary.write_bytes(b"x")
+    assert default_bin_path(packaged, tmp_path / "app" / ".venv") == binary
