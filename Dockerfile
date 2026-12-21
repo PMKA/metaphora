@@ -27,6 +27,10 @@ LABEL org.opencontainers.image.title="Metaphora" \
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     METAPHORA_DATA_DIR=/data
+# spotify-lossless uses ffmpeg to embed tags/cover art into downloaded files.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=app /app/.venv /app/.venv
 COPY --from=app /app/bin/spotify-lossless /app/bin/spotify-lossless
 RUN chmod 755 /app/bin/spotify-lossless
