@@ -18,8 +18,69 @@ const CLASS: Record<DownloadJob["status"], string> = {
   no_flac: "status-partial",
 };
 
+function mb(bytes: number): string {
+  if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
+
+function elapsed(startedAt: string | null): string {
+  if (!startedAt) return "";
+  const secs = Math.max(0, Math.round((Date.now() - new Date(startedAt).getTime()) / 1000));
+  return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+}
+
+function Progress({ job }: { job: DownloadJob }) {
+  if (job.status === "queued") return <span className="dim">Waiting…</span>;
+  if (job.status === "running") {
+    const done = job.bytes_done ?? 0;
+    const total = job.bytes_total_est;
+    const pct = total && total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
+    return (
+      <div className="dl-progress">
+        <div className="progress-bar">
+          <i style={{ width: `${pct ?? 0}%` }} />
+        </div>
+        <span className="dl-progress-text">
+          {pct !== null && total
+            ? `${mb(done)} / ~${mb(total)} · ${pct}%`
+            : `${mb(done)} downloaded`}
+          {job.started_at && <> · {elapsed(job.started_at)}</>}
+          {job.bitrate && <span className="faint"> · {(job.bitrate / 1_000_000).toFixed(1)} Mbps</span>}
+        </span>
+      </div>
+    );
+  }
+  if (job.status === "done") {
+    if (job.dest_path) {
+      return (
+        <div>
+          <div className="ellip" style={{ maxWidth: 360 }} title={job.dest_path}>
+            Filed → {job.dest_path}
+          </div>
+          {job.bytes_done != null && <div className="t-sub">{mb(job.bytes_done)}</div>}
+        </div>
+      );
+    }
+    return (
+      <span className="faint">
+        In inbox — tagging / filing…{job.bytes_done != null ? ` (${mb(job.bytes_done)})` : ""}
+      </span>
+    );
+  }
+  return (
+    <div
+      className={`ellip ${job.status === "failed" ? "status-failed" : "status-partial"}`}
+      style={{ maxWidth: 360 }}
+      title={job.error}
+    >
+      {job.error || (job.status === "no_flac" ? "No FLAC on Spotify" : "Download failed")}
+    </div>
+  );
+}
+
 export function DownloadsView() {
-  const jobs = useAsync(api.downloads, [], 2500);
+  const jobs = useAsync(api.downloads, [], 2000);
   const list = jobs.data ?? [];
   const active = list.filter((j) => j.status === "queued" || j.status === "running").length;
 
@@ -40,7 +101,7 @@ export function DownloadsView() {
               <>
                 {" "}
                 <span className="status-running">
-                  {active} active — refreshing every few seconds.
+                  {active} active — refreshing every couple of seconds.
                 </span>
               </>
             )}
@@ -50,9 +111,8 @@ export function DownloadsView() {
             <thead>
               <tr>
                 <th className="first">Track</th>
-                <th>Quality</th>
                 <th>Status</th>
-                <th className="hide-sm">File / error</th>
+                <th className="hide-sm">Progress / result</th>
                 <th className="last hide-sm">Updated</th>
               </tr>
             </thead>
@@ -61,29 +121,20 @@ export function DownloadsView() {
                 <tr key={j.id}>
                   <td className="first">
                     <div className="t-title">{j.title}</div>
-                    <div className="t-sub">{j.artists.join(", ")}</div>
+                    <div className="t-sub">
+                      {j.artists.join(", ")} · <span className="tag">{j.quality}</span>
+                    </div>
                   </td>
-                  <td className="tag">{j.quality}</td>
                   <td className={CLASS[j.status]}>
                     {LABEL[j.status]}{" "}
                     {j.status === "failed" && (
-                      <button className="linkish" onClick={() => void retry(j)}>
+                      <button type="button" className="linkish" onClick={() => void retry(j)}>
                         retry
                       </button>
                     )}
                   </td>
                   <td className="hide-sm">
-                    <div
-                      className={`ellip ${j.status === "failed" ? "status-failed" : j.status === "no_flac" ? "status-partial" : "faint"}`}
-                      style={{ maxWidth: 360 }}
-                      title={j.status === "failed" || j.status === "no_flac" ? j.error : (j.file_name ?? "")}
-                    >
-                      {j.status === "failed"
-                        ? j.error || "Download failed"
-                        : j.status === "no_flac"
-                          ? j.error || "No FLAC on Spotify"
-                          : (j.file_name ?? "")}
-                    </div>
+                    <Progress job={j} />
                   </td>
                   <td className="last hide-sm nowrap dim" title={when(j.updated_at)}>
                     {when(j.updated_at)}

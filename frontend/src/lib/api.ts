@@ -111,6 +111,11 @@ export type DownloadJob = {
   status: "queued" | "running" | "done" | "failed" | "no_flac";
   error: string;
   file_name: string | null;
+  bytes_done: number | null;
+  bytes_total_est: number | null;
+  bitrate: number | null;
+  started_at: string | null;
+  dest_path: string | null;
   created_at: string;
   updated_at: string;
 };

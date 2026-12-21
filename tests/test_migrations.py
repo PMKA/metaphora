@@ -10,6 +10,7 @@ from alembic.config import Config
 
 DB_DIR = Path(__file__).resolve().parents[1] / "src" / "metaphora" / "db"
 NEW_COLUMNS = {"track_number", "disc_number", "album_date", "album_artist", "album_total"}
+PROGRESS_COLUMNS = {"bytes_done", "bytes_total_est", "bitrate", "started_at"}
 
 
 def _config(db_path: Path) -> Config:
@@ -23,6 +24,14 @@ def _columns(db_path: Path) -> set[str]:
     con = sqlite3.connect(db_path)
     try:
         return {str(r[1]) for r in con.execute("PRAGMA table_info(tracks)")}
+    finally:
+        con.close()
+
+
+def _download_columns(db_path: Path) -> set[str]:
+    con = sqlite3.connect(db_path)
+    try:
+        return {str(r[1]) for r in con.execute("PRAGMA table_info(downloads)")}
     finally:
         con.close()
 
@@ -55,6 +64,7 @@ def test_migration_0003_adds_track_enrichment_columns(tmp_path: Path) -> None:
 
     command.upgrade(cfg, "head")
     assert _columns(db_path) >= NEW_COLUMNS
+    assert _download_columns(db_path) >= PROGRESS_COLUMNS
     assert {"users", "sessions", "settings"} <= _tables(db_path)
     con = sqlite3.connect(db_path)
     try:
@@ -68,4 +78,5 @@ def test_migration_0003_adds_track_enrichment_columns(tmp_path: Path) -> None:
 
     command.downgrade(cfg, "0002")
     assert not NEW_COLUMNS & _columns(db_path)
+    assert not PROGRESS_COLUMNS & _download_columns(db_path)
     assert not {"users", "sessions", "settings"} & _tables(db_path)

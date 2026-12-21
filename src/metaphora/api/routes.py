@@ -480,6 +480,18 @@ async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
                     )
                 ).all()
             )
+    dest_by_name: dict[str, str] = {}
+    names = [r.file_name for r in rows if r.file_name]
+    if names:
+        async with svc.db.session() as s:
+            imports = (
+                await s.scalars(
+                    select(Import).where(Import.file_name.in_(names)).order_by(Import.id)
+                )
+            ).all()
+        for imp in imports:
+            if imp.dest_path:
+                dest_by_name[imp.file_name] = imp.dest_path
     return [
         S.DownloadOut(
             id=r.source_id,
@@ -489,6 +501,11 @@ async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
             status=r.status,
             error=r.error,
             file_name=r.file_name,
+            bytes_done=r.bytes_done,
+            bytes_total_est=r.bytes_total_est,
+            bitrate=r.bitrate,
+            started_at=r.started_at,
+            dest_path=dest_by_name.get(r.file_name) if r.file_name else None,
             created_at=r.created_at,
             updated_at=r.updated_at,
         )

@@ -123,6 +123,11 @@ class DownloadOut(BaseModel):
     status: str
     error: str
     file_name: str | None
+    bytes_done: int | None = None
+    bytes_total_est: int | None = None
+    bitrate: int | None = None
+    started_at: datetime | None = None
+    dest_path: str | None = None
     created_at: datetime
     updated_at: datetime
 

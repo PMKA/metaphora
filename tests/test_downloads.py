@@ -178,6 +178,67 @@ async def test_flac_only_track_is_marked_no_flac_and_not_requeued(
     assert await dl.enqueue(["t1"], quality="best") == 1
 
 
+PROGRESS_BIN = """#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$out"
+printf '0123456789' > "$out/Fake Artist - Fake Song.flac.part"
+echo "Audio file 123 (FLAC_FLAC, 1000000 bit/s)"
+sleep 2.2
+mv "$out/Fake Artist - Fake Song.flac.part" "$out/Fake Artist - Fake Song.flac"
+echo "Audio completed"
+"""
+
+
+async def test_progress_tracks_part_size_bitrate_and_estimate(db: Database, tmp_path: Path) -> None:
+    script = tmp_path / "progress-bin"
+    script.write_text(PROGRESS_BIN)
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    settings = make_settings(tmp_path)
+    settings.download_bin = script
+    async with db.session() as s:
+        s.add(
+            Track(
+                source_id="t1",
+                title="Fake Song",
+                artists=["Fake Artist"],
+                duration_ms=16_000,
+                url="https://open.spotify.com/track/t1",
+            )
+        )
+    dl = Downloader(db, settings)
+    await dl.enqueue(["t1"], quality="flac")
+    await dl.start()
+
+    async def running() -> Download:
+        async with db.session() as s:
+            row = await s.get(Download, "t1")
+            assert row is not None
+            return row
+
+    saw_progress = False
+    for _ in range(30):
+        row = await running()
+        if row.status == "running" and row.bytes_done and row.bitrate == 1_000_000:
+            saw_progress = True
+            assert row.bytes_total_est == 2_000_000  # 1 Mbps * 16 s / 8
+            assert row.started_at is not None
+            break
+        await asyncio.sleep(0.1)
+    assert saw_progress
+    job = await wait_for(db, "t1", "done")
+    assert job.file_name == "Fake Artist - Fake Song.flac"
+    assert job.bytes_done == 10
+    assert job.bytes_total_est == 2_000_000
+    assert job.bitrate == 1_000_000
+    await dl.stop()
+
+
 def test_default_bin_path_in_non_editable_install(tmp_path: Path) -> None:
     from metaphora.acquire.download import BIN_NAME, default_bin_path
 

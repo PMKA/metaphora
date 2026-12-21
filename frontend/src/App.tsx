@@ -69,11 +69,10 @@ export default function App() {
 
 function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () => void }) {
   const status = useAsync(api.status, [], 5000);
-  const [tab, setTabState] = useState<Tab>(() =>
-    TABS.includes(location.hash.slice(1) as Tab)
-      ? (location.hash.slice(1) as Tab)
-      : "playlists",
-  );
+  const [tab, setTabState] = useState<Tab>(() => {
+    const fromHash = location.hash.slice(1).split("?")[0] as Tab;
+    return TABS.includes(fromHash) ? fromHash : "playlists";
+  });
   const setTab = (t: Tab) => {
     setTabState(t);
     history.replaceState(null, "", t === "playlists" ? location.pathname : `#${t}`);

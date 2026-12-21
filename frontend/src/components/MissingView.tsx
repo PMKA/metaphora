@@ -10,6 +10,9 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const [sort, setSort] = useState<"artist" | "title" | "playlists">("artist");
   const [sent, setSent] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const initialParams = new URLSearchParams(location.hash.split("?")[1] ?? "");
+  const [playlistFilter, setPlaylistFilter] = useState(initialParams.get("playlist") ?? "all");
+  const [query, setQuery] = useState(initialParams.get("q") ?? "");
 
   useEffect(() => {
     const data = settings.data;
@@ -18,16 +21,50 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     }
   }, [settings.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (playlistFilter !== "all") params.set("playlist", playlistFilter);
+    if (query.trim()) params.set("q", query.trim());
+    const qs = params.toString();
+    history.replaceState(null, "", qs ? `#missing?${qs}` : "#missing");
+  }, [playlistFilter, query]);
+
   const rows = useMemo(() => {
     const list = [...(missing.data ?? [])];
     const key = (t: Track) =>
-      sort === "artist" ? `${t.artists[0] ?? ""} ${t.album}` : sort === "title" ? t.title : String(999 - t.playlists.length);
+      sort === "artist"
+        ? `${t.artists[0] ?? ""} ${t.album}`
+        : sort === "title"
+          ? t.title
+          : String(999 - t.playlists.length);
     return list.sort((a, b) => key(a).localeCompare(key(b)));
   }, [missing.data, sort]);
 
-  const albums = new Set(rows.map((t) => `${t.artists[0]}\u0000${t.album}`)).size;
+  const playlistCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of rows) {
+      for (const p of t.playlists) counts.set(p, (counts.get(p) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  }, [rows]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return rows.filter((t) => {
+      if (playlistFilter !== "all" && !t.playlists.includes(playlistFilter)) return false;
+      if (!q) return true;
+      return (
+        t.title.toLowerCase().includes(q) ||
+        t.album.toLowerCase().includes(q) ||
+        t.artists.some((a) => a.toLowerCase().includes(q))
+      );
+    });
+  }, [rows, playlistFilter, query]);
+
+  const albums = new Set(filtered.map((t) => `${t.artists[0]}\u0000${t.album}`)).size;
   const jobById = new Map<string, DownloadJob>((jobs.data ?? []).map((j) => [j.id, j]));
   const dlEnabled = settings.data?.enabled ?? false;
+  const hasFilter = playlistFilter !== "all" || query.trim() !== "";
 
   const downloadOne = async (t: Track) => {
     await api.downloadQueue({ track_ids: [t.id] });
@@ -35,9 +72,10 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   };
 
   const downloadAll = async () => {
+    if (filtered.length === 0) return;
     setBusy(true);
     try {
-      await api.downloadQueue({});
+      await api.downloadQueue({ track_ids: filtered.map((t) => t.id) });
       jobs.reload();
     } finally {
       setBusy(false);
@@ -50,14 +88,17 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
         <div className="page" style={{ maxWidth: "none", paddingBottom: 0 }}>
           <h1 className="page-title">Missing from your library</h1>
           <p className="page-sub">
-            {rows.length} tracks across {albums} albums, from the playlists you sync. Buy or rip them, drop the files in
+            {filtered.length === rows.length
+              ? `${rows.length} tracks across ${albums} albums`
+              : `${filtered.length} of ${rows.length} tracks across ${albums} albums`}
+            , from the playlists you sync. Buy or rip them, drop the files in
             the import folder, and they join their playlists on the next sync.{dlEnabled && (
               <>
                 {" "}
                 Or download them from Spotify — <b>FLAC only</b> (tracks Spotify doesn't serve in
                 FLAC are marked "no FLAC on Spotify").{" "}
-                <button type="button" className="linkish" disabled={busy || rows.length === 0} onClick={downloadAll}>
-                  {busy ? "queuing…" : "download all missing"}{" "}
+                <button type="button" className="linkish" disabled={busy || filtered.length === 0} onClick={downloadAll}>
+                  {busy ? "queuing…" : hasFilter ? `download ${filtered.length} filtered` : "download all missing"}{" "}
                 </button>{" "}
                 <label className="faint" style={{ marginLeft: 8 }}>
                   <input
@@ -85,10 +126,44 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
               </span>
             ))}
           </p>
+          <div className="filters">
+            <select
+              className="field"
+              value={playlistFilter}
+              onChange={(e) => setPlaylistFilter(e.target.value)}
+              aria-label="Filter by playlist"
+            >
+              <option value="all">All playlists ({rows.length})</option>
+              {playlistCounts.map(([name, count]) => (
+                <option key={name} value={name}>
+                  {name} ({count})
+                </option>
+              ))}
+            </select>
+            <input
+              className="field"
+              style={{ flex: 1, minWidth: 220 }}
+              placeholder="Filter artist, title or album"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {hasFilter && (
+              <button
+                type="button"
+                className="linkish"
+                onClick={() => {
+                  setPlaylistFilter("all");
+                  setQuery("");
+                }}
+              >
+                clear filter
+              </button>
+            )}
+          </div>
         </div>
-        {rows.length > 0 ? (
+        {filtered.length > 0 ? (
           <TrackTable
-            tracks={rows}
+            tracks={filtered}
             showPlaylists
             onChanged={missing.reload}
             extraAction={(t) => (
@@ -171,7 +246,11 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
         ) : (
           !missing.loading && (
             <div className="empty">
-              <p>Nothing is missing. Every track in your synced playlists is in your library.</p>
+              <p>
+                {hasFilter
+                  ? "No missing tracks match this filter."
+                  : "Nothing is missing. Every track in your synced playlists is in your library."}
+              </p>
             </div>
           )
         )}

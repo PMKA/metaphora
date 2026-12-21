@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import logging
 import os
-import subprocess
+import re
 import sys
 from pathlib import Path
 
@@ -26,6 +26,14 @@ log = logging.getLogger(__name__)
 
 QUALITIES = ("best", "flac", "ogg320", "ogg160", "aac")
 BIN_NAME = "spotify-lossless"
+
+
+_BITRATE_RE = re.compile(r"(\d+)\s*bit/s", re.IGNORECASE)
+
+
+def _parse_bitrate(line: str) -> int | None:
+    match = _BITRATE_RE.search(line)
+    return int(match.group(1)) if match else None
 
 
 def is_no_flac_error(quality: str, detail: str) -> bool:
@@ -149,6 +157,8 @@ class Downloader:
                 else:
                     existing.status, existing.error = "queued", ""
                     existing.quality, existing.updated_at = quality, utcnow()
+                    existing.started_at = None
+                    existing.bytes_done = existing.bytes_total_est = existing.bitrate = None
                 added += 1
         if added:
             self.wake()
@@ -229,7 +239,9 @@ class Downloader:
             )
             if row is None:
                 return None
-            row.status, row.updated_at = "running", utcnow()
+            now = utcnow()
+            row.status, row.updated_at, row.started_at = "running", now, now
+            row.bytes_done, row.bytes_total_est, row.bitrate = 0, None, None
             return row
 
     async def _run_job(self, job: Download) -> None:
@@ -246,24 +258,70 @@ class Downloader:
             job.url,
         ]
         log.info("Downloading %s (%s)", job.title, job.quality)
+        duration_ms = await self._duration_ms(job.source_id)
         try:
-            result = await asyncio.to_thread(
-                subprocess.run,
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.settings.download_timeout,
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
                 env=self._env(),
             )
+        except OSError as exc:
+            await self._finish(job, "failed", error=f"{exc.__class__.__name__}: {exc}")
+            return
+        stdout = proc.stdout
+        assert stdout is not None
+        lines: list[str] = []
+
+        async def read_output() -> None:
+            while True:
+                raw = await stdout.readline()
+                if not raw:
+                    return
+                line = raw.decode(errors="replace").strip()
+                if not line:
+                    continue
+                lines.append(line)
+                bitrate = _parse_bitrate(line)
+                if bitrate is not None:
+                    est = bitrate * duration_ms // 8000 if duration_ms else None
+                    await self._update_progress(job.source_id, total=est, bitrate=bitrate)
+
+        async def poll_part() -> None:
+            while True:
+                await asyncio.sleep(1.0)
+                part = self._current_part()
+                if part is not None:
+                    try:
+                        size = part.stat().st_size
+                    except OSError:
+                        continue
+                    await self._update_progress(job.source_id, done=size)
+
+        reader = asyncio.create_task(read_output())
+        poller = asyncio.create_task(poll_part())
+        timed_out = False
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=self.settings.download_timeout)
         except TimeoutError:
+            timed_out = True
+            proc.kill()
+            await proc.wait()
+        finally:
+            for task in (reader, poller):
+                task.cancel()
+            await asyncio.gather(reader, poller, return_exceptions=True)
+
+        if timed_out:
             await self._finish(
                 job, "failed", error=f"timed out after {self.settings.download_timeout}s"
             )
             return
-        if result.returncode != 0:
-            err = (result.stderr or result.stdout or "").strip().splitlines()
-            detail = str(err[-1])[:500] if err else f"exit {result.returncode}"
-            if is_no_flac_error(job.quality, detail):
+        if proc.returncode != 0:
+            detail = str(lines[-1])[:500] if lines else f"exit {proc.returncode}"
+            if is_no_flac_error(job.quality, detail) or (
+                job.quality == "flac" and any(is_no_flac_error(job.quality, line) for line in lines)
+            ):
                 await self._finish(
                     job,
                     "no_flac",
@@ -276,19 +334,59 @@ class Downloader:
         if newest is None:
             await self._finish(job, "failed", error="binary finished but produced no file")
             return
-        await self._finish(job, "done", file_name=newest.name)
+        size = newest.stat().st_size
+        await self._finish(job, "done", file_name=newest.name, bytes_done=size)
+
+    async def _duration_ms(self, source_id: str) -> int | None:
+        async with self.db.session() as s:
+            row = await s.get(Track, source_id)
+            return row.duration_ms if row is not None else None
+
+    async def _update_progress(
+        self,
+        source_id: str,
+        *,
+        done: int | None = None,
+        total: int | None = None,
+        bitrate: int | None = None,
+    ) -> None:
+        async with self.db.session() as s:
+            row = await s.get(Download, source_id)
+            if row is None:
+                return
+            if done is not None:
+                row.bytes_done = done
+            if total is not None:
+                row.bytes_total_est = total
+            if bitrate is not None:
+                row.bitrate = bitrate
+
+    def _current_part(self) -> Path | None:
+        assert self.settings.inbox_dir is not None
+        parts = [
+            p
+            for p in self.settings.inbox_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.name.endswith(".part")
+        ]
+        return max(parts, key=lambda p: p.stat().st_mtime, default=None)
 
     def _newest_in_inbox(self) -> Path | None:
         assert self.settings.inbox_dir is not None
         files = [
             p
             for p in self.settings.inbox_dir.iterdir()
-            if p.is_file() and not p.name.startswith(".")
+            if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part")
         ]
         return max(files, key=lambda p: p.stat().st_mtime, default=None)
 
     async def _finish(
-        self, job: Download, status: str, error: str = "", file_name: str | None = None
+        self,
+        job: Download,
+        status: str,
+        error: str = "",
+        file_name: str | None = None,
+        *,
+        bytes_done: int | None = None,
     ) -> None:
         async with self.db.session() as s:
             row = await s.get(Download, job.source_id)
@@ -296,5 +394,9 @@ class Downloader:
                 return
             row.status, row.error = status, error
             row.file_name = file_name
+            if bytes_done is not None:
+                row.bytes_done = bytes_done
+                if row.bytes_total_est is None:
+                    row.bytes_total_est = bytes_done
             row.updated_at = utcnow()
         log.info("Download %s: %s %s", job.title, status, error or file_name or "")

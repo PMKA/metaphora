@@ -275,4 +275,10 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
   background: var(--bg); border: 1px solid var(--rule); border-radius: 3px;
   padding: 6px 8px; word-break: break-all; text-transform: none; letter-spacing: 0;
 }
+.dl-progress { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.progress-bar { width: 140px; height: 4px; background: var(--rule); border-radius: 2px; overflow: hidden; flex: none; }
+.progress-bar i { display: block; height: 100%; background: var(--accent); transition: width 0.4s ease; }
+.dl-progress-text { font-size: var(--f-xs); color: var(--text-2); font-variant-numeric: tabular-nums; }
+.filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.filters .field { min-width: 160px; }
 .dim { color: var(--text-3); }
