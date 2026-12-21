@@ -25,7 +25,16 @@ from metaphora.core.auth import PENDING_MINUTES, SESSION_DAYS
 from metaphora.core.http import HttpError
 from metaphora.core.models import SourceTrack
 from metaphora.core.schedule import Schedule, ScheduleError, Scheduler
-from metaphora.db.tables import Import, Override, Playlist, PlaylistTrack, Run, Track, User
+from metaphora.db.tables import (
+    Download,
+    Import,
+    Override,
+    Playlist,
+    PlaylistTrack,
+    Run,
+    Track,
+    User,
+)
 from metaphora.security import totp_uri
 from metaphora.services import Services
 from metaphora.sources.spotify import NotConnected, SpotifySource
@@ -459,8 +468,18 @@ def _downloader(svc: Services) -> Downloader:
 
 @router.get("/downloads", response_model=list[S.DownloadOut])
 async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
-    dl = _downloader(svc)
-    rows = await dl.jobs(limit=min(limit, 500))
+    cap = min(limit, 500)
+    if svc.downloader is not None:
+        rows: list[Download] = await svc.downloader.jobs(limit=cap)
+    else:
+        async with svc.db.session() as s:
+            rows = list(
+                (
+                    await s.scalars(
+                        select(Download).order_by(Download.updated_at.desc()).limit(cap)
+                    )
+                ).all()
+            )
     return [
         S.DownloadOut(
             id=r.source_id,

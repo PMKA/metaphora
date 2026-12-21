@@ -8,10 +8,11 @@ import { RunsView } from "./components/RunsView";
 import { ImportsView } from "./components/ImportsView";
 import { SetupView } from "./components/SetupView";
 import { AccountView } from "./components/AccountView";
+import { DownloadsView } from "./components/DownloadsView";
 import { LoginView, SetupWizard, TotpChallenge } from "./components/AuthView";
 
-type Tab = "playlists" | "missing" | "imports" | "runs" | "setup" | "account";
-const TABS: Tab[] = ["playlists", "missing", "imports", "runs", "setup", "account"];
+type Tab = "playlists" | "missing" | "downloads" | "imports" | "runs" | "setup" | "account";
+const TABS: Tab[] = ["playlists", "missing", "downloads", "imports", "runs", "setup", "account"];
 const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 function readNotice(): { kind: "ok" | "bad"; text: string } | null {
@@ -79,6 +80,7 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
   };
   const [notice, setNotice] = useState(readNotice);
   const [missingCount, setMissingCount] = useState<number | null>(null);
+  const [downloadCount, setDownloadCount] = useState<number | null>(null);
   const s = status.data;
   const ready = !!s?.source.ready && !!s?.target.ready;
 
@@ -95,9 +97,30 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
       .catch(() => undefined);
   }, [s?.sync.running]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const check = () => {
+      api
+        .downloads()
+        .then((jobs) => {
+          if (!cancelled) {
+            setDownloadCount(jobs.filter((j) => j.status === "queued" || j.status === "running").length);
+          }
+        })
+        .catch(() => undefined);
+    };
+    check();
+    const id = window.setInterval(check, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [tab]);
+
   const tabs: [Tab, string, number | null][] = [
     ["playlists", "Playlists", null],
     ["missing", "Missing", missingCount],
+    ["downloads", "Downloads", downloadCount || null],
     ...(s?.import_enabled ? ([["imports", "Imports", null]] as [Tab, string, null][]) : []),
     ["runs", "History", null],
     ["setup", "Setup", null],
@@ -141,6 +164,7 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
         <PlaylistsView syncing={!!s?.sync.running} ready={ready} onSync={status.reload} />
       )}
       {tab === "missing" && <MissingView lidarr={!!s?.lidarr_enabled} />}
+      {tab === "downloads" && <DownloadsView />}
       {tab === "imports" && <ImportsView />}
       {tab === "runs" && <RunsView running={!!s?.sync.running} schedule={s?.sync.schedule ?? null} />}
       {tab === "setup" && s && <SetupView status={s} onChange={status.reload} />}
