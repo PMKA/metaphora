@@ -59,7 +59,7 @@ export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; re
   const totals = included.reduce((a, p) => [a[0] + p.matched, a[1] + p.total], [0, 0]);
 
   return (
-    <div className="body">
+    <div className={`body${selected ? " has-selection" : ""}`}>
       <aside className="sidebar">
         <div className="sidebar-head">
           <span>
@@ -98,6 +98,7 @@ export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; re
             onChange={(next) => lists.setData(all.map((x) => (x.id === next.id ? next : x)))}
             onSync={onSync}
             onRefresh={() => lists.reload()}
+            onBack={() => setSelected(null)}
           />
         )}
       </main>
@@ -133,12 +134,14 @@ function PlaylistDetail({
   onChange,
   onSync,
   onRefresh,
+  onBack,
 }: {
   p: Playlist;
   syncing: boolean;
   onChange: (p: Playlist) => void;
   onSync: () => void;
   onRefresh: () => void;
+  onBack: () => void;
 }) {
   const tracks = useAsync(() => api.tracks(p.id), [p.id, p.synced_at]);
   const missing = p.total - p.matched;
@@ -240,6 +243,9 @@ function PlaylistDetail({
           )}
           {p.error && <p className="pl-desc status-failed">{p.error}</p>}
           <div className="actions">
+            <button className="btn quiet only-sm" onClick={onBack}>
+              ← Playlists
+            </button>
             <button
               className="btn"
               disabled={syncing || !p.enabled || !p.present}
