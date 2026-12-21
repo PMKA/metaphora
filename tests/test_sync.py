@@ -1,0 +1,122 @@
+from sqlalchemy import select
+
+from metaphora.core.models import LibraryTrack, SourceTrack
+from metaphora.core.sync import SyncEngine
+from metaphora.db.engine import Database
+from metaphora.db.tables import Override, Playlist, Run, Track
+from tests.conftest import FakeSource, FakeTarget
+
+
+def st(sid: str, title: str, artist: str = "Band", ms: int = 200_000) -> SourceTrack:
+    return SourceTrack(sid, title, (artist,), "Album", ms)
+
+
+def lt(tid: str, title: str, artist: str = "Band") -> LibraryTrack:
+    return LibraryTrack(tid, title, artist, (artist,), "Album", artist, 200)
+
+
+async def test_creates_then_updates_idempotently(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Road Trip", [st("s1", "One"), st("s2", "Missing"), st("s3", "Two")], "u1")
+    target = FakeTarget([lt("a", "One"), lt("b", "Two")])
+    engine = SyncEngine(db, source, target)
+
+    await engine.run()
+    assert list(target.playlists) == ["nd1"]
+    assert target.playlists["nd1"].track_ids == ("a", "b")
+    assert target.playlists["nd1"].name == "Road Trip"
+    assert target.comments["nd1"].startswith("desc\n\nSynced from Spotify")
+    assert target.covers["nd1"] == b"img:u1"
+
+    target.calls.clear()
+    await engine.run()
+    assert target.calls == []  # nothing changed, nothing written
+
+    async with db.session() as s:
+        p = await s.get(Playlist, "p1")
+        assert p and p.matched == 2 and p.total == 3 and p.target_id == "nd1"
+        missing = await s.get(Track, "s2")
+        assert missing and missing.target_id is None
+        runs = (await s.scalars(select(Run))).all()
+        assert [r.status for r in runs] == ["ok", "ok"]
+
+
+async def test_library_growth_and_order_change(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One"), st("s2", "Two")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    await engine.run()
+    target.tracks.append(lt("b", "Two"))
+    source.playlists["p1"].tracks.reverse()
+    await engine.run()
+    assert target.playlists["nd1"].track_ids == ("b", "a")
+
+
+async def test_recreates_deleted_playlist_and_new_cover(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One")], "u1")
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    await engine.run()
+    del target.playlists["nd1"]
+    source.add("p1", "Mix", [st("s1", "One")], "u2")
+    await engine.run()
+    assert "nd2" in target.playlists and target.covers["nd2"] == b"img:u2"
+
+
+async def test_overrides_and_ignored(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "Nope"), st("s2", "Skip me")])
+    target = FakeTarget([lt("a", "Something else", "Other")])
+    engine = SyncEngine(db, source, target)
+    async with db.session() as s:
+        s.add(Override(source_id="s1", target_id="a"))
+        s.add(Override(source_id="s2", ignored=True))
+    await engine.run()
+    assert target.playlists["nd1"].track_ids == ("a",)
+
+
+async def test_disabled_playlist_skipped_and_errors_isolated(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Good", [st("s1", "One")])
+    source.add("p2", "Bad", [st("s2", "One")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    await engine.refresh_playlists()
+
+    async def boom(summary):  # type: ignore[no-untyped-def]
+        if summary.source_id == "p2":
+            raise RuntimeError("kaboom")
+        return source.playlists[summary.source_id]
+
+    source.get_playlist = boom  # type: ignore[method-assign]
+    run_id = await engine.run()
+    async with db.session() as s:
+        run = await s.get(Run, run_id)
+        assert run and run.status == "partial" and run.errors == 1
+        bad = await s.get(Playlist, "p2")
+        assert bad and bad.status == "error"
+        bad.enabled = False
+    run_id = await engine.run()
+    async with db.session() as s:
+        run = await s.get(Run, run_id)
+        assert run and run.status == "ok" and run.playlists == 1
+
+
+async def test_fresh_database_adopts_existing_playlist(db: Database, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from metaphora.db.engine import Database as Db
+    from metaphora.db.engine import migrate
+
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One")], "u1")
+    target = FakeTarget([lt("a", "One")])
+    await SyncEngine(db, source, target).run()
+    other = tmp_path / "fresh.db"
+    migrate(other)
+    fresh = Db(other)
+    try:
+        await SyncEngine(fresh, source, target).run()
+    finally:
+        await fresh.close()
+    assert list(target.playlists) == ["nd1"]

@@ -1,0 +1,97 @@
+"""Settings, read from environment variables (prefix METAPHORA_) or a .env file."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_STORE_LINKS = {
+    "Qobuz": "https://www.qobuz.com/search?q={query}",
+    "Bandcamp": "https://bandcamp.com/search?q={query}&item_type=t",
+    "7digital": "https://www.7digital.com/search?q={query}",
+}
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="METAPHORA_", env_file=".env", env_nested_delimiter="__", extra="ignore"
+    )
+
+    # Server
+    host: str = "0.0.0.0"
+    port: int = 8484
+    base_url: str = Field(
+        default="http://127.0.0.1:8484",
+        description="Address people open Metaphora at. Used to build the Spotify redirect URI.",
+    )
+    data_dir: Path = Path("/data")
+    log_level: str = "INFO"
+    ui_password: SecretStr | None = Field(
+        default=None, description="If set, the UI and API ask for this password (user 'metaphora')."
+    )
+
+    # Plugins
+    source: str = "spotify"
+    target: str = "navidrome"
+
+    # Spotify
+    spotify_client_id: str | None = None
+    spotify_redirect_uri: str | None = Field(
+        default=None, description="Defaults to {base_url}/api/auth/spotify/callback."
+    )
+    spotify_include_liked: bool = False
+    spotify_market: str | None = None
+
+    # Navidrome
+    navidrome_url: str | None = None
+    navidrome_user: str | None = None
+    navidrome_password: SecretStr | None = None
+    navidrome_public_playlists: bool = False
+    navidrome_playlist_prefix: str = ""
+
+    # Sync
+    sync_interval_minutes: int = Field(
+        default=360, ge=0, description="0 turns scheduled syncs off."
+    )
+    sync_on_start: bool = False
+    fuzzy_min_score: float = 90.0
+
+    # Import inbox
+    inbox_dir: Path | None = None
+    library_dir: Path | None = None
+    import_subdir: str = ""
+    import_settle_seconds: float = 20.0
+    import_delete_duplicates: bool = False
+
+    # Missing tracks
+    store_links: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_STORE_LINKS))
+
+    # Lidarr (optional)
+    lidarr_url: str | None = None
+    lidarr_api_key: SecretStr | None = None
+    lidarr_root_folder: str | None = None
+    lidarr_quality_profile_id: int | None = None
+    lidarr_metadata_profile_id: int | None = None
+
+    @field_validator("base_url", "navidrome_url", "lidarr_url")
+    @classmethod
+    def _no_trailing_slash(cls, v: str | None) -> str | None:
+        return v.rstrip("/") if v else v
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "metaphora.db"
+
+    @property
+    def redirect_uri(self) -> str:
+        return self.spotify_redirect_uri or f"{self.base_url}/api/auth/spotify/callback"
+
+    @property
+    def import_enabled(self) -> bool:
+        return self.inbox_dir is not None and self.library_dir is not None
+
+    @property
+    def lidarr_enabled(self) -> bool:
+        return bool(self.lidarr_url and self.lidarr_api_key and self.lidarr_root_folder)
