@@ -146,6 +146,38 @@ async def test_failed_binary_marks_job_failed(db: Database, tmp_path: Path) -> N
     await dl.stop()
 
 
+async def test_flac_only_track_is_marked_no_flac_and_not_requeued(
+    db: Database, tmp_path: Path
+) -> None:
+    no_flac = tmp_path / "no-flac-bin"
+    no_flac.write_text(
+        "#!/bin/sh\necho 'this track does not offer the requested format (flac)' >&2\nexit 1\n"
+    )
+    no_flac.chmod(no_flac.stat().st_mode | stat.S_IXUSR)
+    settings = make_settings(tmp_path)
+    settings.download_bin = no_flac
+    settings.download_quality = "flac"
+    async with db.session() as s:
+        s.add(
+            Track(
+                source_id="t1",
+                title="Only OGG",
+                artists=["Band"],
+                url="https://open.spotify.com/track/t1",
+            )
+        )
+    dl = Downloader(db, settings)
+    assert await dl.enqueue(["t1"], quality="flac") == 1
+    await dl.start()
+    job = await wait_for(db, "t1", "no_flac")
+    assert "FLAC" in job.error
+    await dl.stop()
+    assert await dl.enqueue_missing() == 0
+    assert await dl.enqueue(["t1"], quality="flac") == 0
+    # Choosing a lower quality explicitly can still retry it.
+    assert await dl.enqueue(["t1"], quality="best") == 1
+
+
 def test_default_bin_path_in_non_editable_install(tmp_path: Path) -> None:
     from metaphora.acquire.download import BIN_NAME, default_bin_path
 

@@ -7,6 +7,7 @@ const LABEL: Record<DownloadJob["status"], string> = {
   running: "Downloading",
   done: "Done",
   failed: "Failed",
+  no_flac: "No FLAC",
 };
 
 const CLASS: Record<DownloadJob["status"], string> = {
@@ -14,6 +15,7 @@ const CLASS: Record<DownloadJob["status"], string> = {
   running: "status-running",
   done: "status-ok",
   failed: "status-failed",
+  no_flac: "status-partial",
 };
 
 export function DownloadsView() {
@@ -72,11 +74,15 @@ export function DownloadsView() {
                   </td>
                   <td className="hide-sm">
                     <div
-                      className={`ellip ${j.status === "failed" ? "status-failed" : "faint"}`}
+                      className={`ellip ${j.status === "failed" ? "status-failed" : j.status === "no_flac" ? "status-partial" : "faint"}`}
                       style={{ maxWidth: 360 }}
-                      title={j.status === "failed" ? j.error : (j.file_name ?? "")}
+                      title={j.status === "failed" || j.status === "no_flac" ? j.error : (j.file_name ?? "")}
                     >
-                      {j.status === "failed" ? j.error || "Download failed" : (j.file_name ?? "")}
+                      {j.status === "failed"
+                        ? j.error || "Download failed"
+                        : j.status === "no_flac"
+                          ? j.error || "No FLAC on Spotify"
+                          : (j.file_name ?? "")}
                     </div>
                   </td>
                   <td className="last hide-sm nowrap dim" title={when(j.updated_at)}>

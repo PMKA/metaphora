@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type DownloadJob, type Track } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { TrackTable } from "./TrackTable";
@@ -10,6 +10,13 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const [sort, setSort] = useState<"artist" | "title" | "playlists">("artist");
   const [sent, setSent] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const data = settings.data;
+    if (data && data.quality !== "flac") {
+      void api.setDownloadSettings({ quality: "flac" }).then(() => settings.reload());
+    }
+  }, [settings.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const rows = useMemo(() => {
     const list = [...(missing.data ?? [])];
@@ -47,25 +54,10 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
             the import folder, and they join their playlists on the next sync.{dlEnabled && (
               <>
                 {" "}
-                Or download them from Spotify at{" "}
-                <select
-                  className="field"
-                  style={{ padding: "2px 6px" }}
-                  value={settings.data?.quality ?? "flac"}
-                  onChange={async (e) => {
-                    await api.setDownloadSettings({ quality: e.target.value });
-                    settings.reload();
-                  }}
-                  aria-label="Download quality"
-                >
-                  {(settings.data?.qualities ?? ["flac"]).map((q) => (
-                    <option key={q} value={q}>
-                      {q}
-                    </option>
-                  ))}
-                </select>{" "}
-                <button className="linkish" disabled={busy || rows.length === 0} onClick={downloadAll}>
-                  {busy ? "queuing…" : "download all missing"}
+                Or download them from Spotify — <b>FLAC only</b> (tracks Spotify doesn't serve in
+                FLAC are marked "no FLAC on Spotify").{" "}
+                <button type="button" className="linkish" disabled={busy || rows.length === 0} onClick={downloadAll}>
+                  {busy ? "queuing…" : "download all missing"}{" "}
                 </button>{" "}
                 <label className="faint" style={{ marginLeft: 8 }}>
                   <input
@@ -107,15 +99,44 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                     if (job && (job.status === "queued" || job.status === "running"))
                       return <span className="faint"> {job.status === "queued" ? "queued…" : "downloading…"}</span>;
                     if (job?.status === "done") return <span className="faint"> in inbox, filing soon</span>;
+                    if (job?.status === "no_flac")
+                      return (
+                        <span className="status-partial" title={job.error}>
+                          {" "}
+                          no FLAC on Spotify
+                        </span>
+                      );
                     if (job?.status === "failed")
                       return (
-                        <span className="status-failed" title={job.error}>
+                        <span>
                           {" "}
-                          failed — retry
+                          <button
+                            type="button"
+                            className="linkish status-failed"
+                            title={job.error}
+                            onClick={() => downloadOne(t)}
+                          >
+                            retry
+                          </button>
+                          <span
+                            className="t-sub status-failed"
+                            style={{
+                              display: "inline-block",
+                              maxWidth: 200,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              verticalAlign: "bottom",
+                            }}
+                            title={job.error}
+                          >
+                            {" "}
+                            {job.error || "Download failed"}
+                          </span>
                         </span>
                       );
                     return (
-                      <button className="linkish" onClick={() => downloadOne(t)}>
+                      <button type="button" className="linkish" onClick={() => downloadOne(t)}>
                         download
                       </button>
                     );

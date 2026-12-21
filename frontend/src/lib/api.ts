@@ -108,7 +108,7 @@ export type DownloadJob = {
   title: string;
   artists: string[];
   quality: string;
-  status: "queued" | "running" | "done" | "failed";
+  status: "queued" | "running" | "done" | "failed" | "no_flac";
   error: string;
   file_name: string | null;
   created_at: string;

@@ -28,6 +28,18 @@ QUALITIES = ("best", "flac", "ogg320", "ogg160", "aac")
 BIN_NAME = "spotify-lossless"
 
 
+def is_no_flac_error(quality: str, detail: str) -> bool:
+    """Recognise spotify-lossless saying the track has no FLAC version."""
+    if quality != "flac":
+        return False
+    text = detail.lower()
+    return (
+        "does not offer the requested format" in text
+        or ("requested format" in text and "flac" in text)
+        or "not available in flac" in text
+    )
+
+
 def default_bin_path(module_file: Path | None = None, prefix: Path | None = None) -> Path:
     """Find the bundled binary in both editable checkouts and non-editable installs."""
     module_file = Path(__file__).resolve() if module_file is None else module_file
@@ -121,6 +133,8 @@ class Downloader:
                     continue
                 existing = await s.get(Download, t.source_id)
                 if existing is not None and existing.status in ("queued", "running", "done"):
+                    continue
+                if existing is not None and existing.status == "no_flac" and quality == "flac":
                     continue
                 if existing is None:
                     s.add(
@@ -249,6 +263,13 @@ class Downloader:
         if result.returncode != 0:
             err = (result.stderr or result.stdout or "").strip().splitlines()
             detail = str(err[-1])[:500] if err else f"exit {result.returncode}"
+            if is_no_flac_error(job.quality, detail):
+                await self._finish(
+                    job,
+                    "no_flac",
+                    error="No FLAC on Spotify (only lower quality is offered)",
+                )
+                return
             await self._finish(job, "failed", error=detail)
             return
         newest = self._newest_in_inbox()
