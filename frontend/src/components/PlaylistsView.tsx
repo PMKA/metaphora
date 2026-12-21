@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type Playlist } from "../lib/api";
+import { api, type DownloadJob, type DownloadSettings, type Playlist } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { ago, pct, plainText } from "../lib/format";
 import { coverAccent, FALLBACK_ACCENT } from "../lib/coverColor";
@@ -97,6 +97,7 @@ export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; re
             syncing={syncing}
             onChange={(next) => lists.setData(all.map((x) => (x.id === next.id ? next : x)))}
             onSync={onSync}
+            onRefresh={() => lists.reload()}
           />
         )}
       </main>
@@ -131,15 +132,76 @@ function PlaylistDetail({
   syncing,
   onChange,
   onSync,
+  onRefresh,
 }: {
   p: Playlist;
   syncing: boolean;
   onChange: (p: Playlist) => void;
   onSync: () => void;
+  onRefresh: () => void;
 }) {
   const tracks = useAsync(() => api.tracks(p.id), [p.id, p.synced_at]);
   const missing = p.total - p.matched;
   const synced = p.status === "synced";
+  const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  const [dl, setDl] = useState<DownloadSettings | null>(null);
+  const [queueing, setQueueing] = useState(false);
+
+  useEffect(() => {
+    void api.downloadSettings().then(setDl).catch(() => undefined);
+  }, []);
+
+  const refreshJobs = async () => {
+    try {
+      setJobs(await api.downloads());
+    } catch {
+      /* keep the last known jobs */
+    }
+  };
+
+  useEffect(() => {
+    void refreshJobs();
+  }, [p.id]);
+
+  const jobById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const missingTracks = useMemo(
+    () => (tracks.data ?? []).filter((t) => !t.target_id && !t.ignored),
+    [tracks.data],
+  );
+  const counts = useMemo(() => {
+    let active = 0;
+    let done = 0;
+    let noFlac = 0;
+    let failed = 0;
+    let none = 0;
+    for (const t of missingTracks) {
+      const st = jobById.get(t.id)?.status;
+      if (st === "queued" || st === "running") active += 1;
+      else if (st === "done") done += 1;
+      else if (st === "no_flac") noFlac += 1;
+      else if (st === "failed") failed += 1;
+      else none += 1;
+    }
+    return { active, done, noFlac, failed, none };
+  }, [missingTracks, jobById]);
+
+  useEffect(() => {
+    if (counts.active === 0) return;
+    const timer = setInterval(() => void refreshJobs(), 2000);
+    return () => clearInterval(timer);
+  }, [counts.active]);
+
+  // The importer rescans and rematches this playlist once the files land; refresh the
+  // playlist and its track list a little later so the new matches show up.
+  useEffect(() => {
+    if (counts.active > 0 || counts.done === 0) return;
+    const timer = setTimeout(() => {
+      void refreshJobs();
+      tracks.reload();
+      onRefresh();
+    }, 12000);
+    return () => clearTimeout(timer);
+  }, [counts.active, counts.done]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <>
@@ -188,6 +250,27 @@ function PlaylistDetail({
             >
               Sync this playlist
             </button>
+            {dl?.enabled && dl.healthy && missingTracks.length > 0 && (
+              <button
+                className="btn primary"
+                disabled={queueing || counts.active > 0 || !p.enabled || !p.present}
+                onClick={async () => {
+                  setQueueing(true);
+                  try {
+                    await api.downloadQueue({ playlist_ids: [p.id] });
+                    await refreshJobs();
+                  } finally {
+                    setQueueing(false);
+                  }
+                }}
+              >
+                {queueing
+                  ? "Queueing…"
+                  : counts.active > 0
+                    ? `Downloading ${counts.done + counts.noFlac + counts.failed} / ${missingTracks.length}…`
+                    : "Download missing & sync"}
+              </button>
+            )}
             {p.url && (
               <a className="btn quiet" href={p.url} target="_blank" rel="noreferrer">
                 Open in Spotify
@@ -202,6 +285,19 @@ function PlaylistDetail({
               Include in sync
             </label>
           </div>
+          {missingTracks.length > 0 &&
+            (counts.active > 0 || counts.done > 0 || counts.noFlac > 0 || counts.failed > 0) && (
+              <p className="page-sub" style={{ marginTop: 8 }}>
+                {counts.active > 0 && `${counts.active} downloading`}
+                {counts.done > 0 &&
+                  `${counts.active > 0 ? " · " : ""}${counts.done} filed${
+                    counts.active === 0 ? " — rematching this playlist…" : ""
+                  }`}
+                {counts.noFlac > 0 && ` · ${counts.noFlac} no FLAC on Spotify`}
+                {counts.failed > 0 && ` · ${counts.failed} failed`}
+                {counts.none > 0 && counts.active === 0 && ` · ${counts.none} not queued`}
+              </p>
+            )}
         </div>
       </section>
       {tracks.data && tracks.data.length > 0 ? (

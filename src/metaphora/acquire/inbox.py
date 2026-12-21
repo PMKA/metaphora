@@ -177,7 +177,7 @@ class InboxImporter:
         subdir: str = "",
         settle_seconds: float = 20.0,
         delete_duplicates: bool = False,
-        after_import: Callable[[int], Awaitable[None]] | None = None,
+        after_import: Callable[[int, list[str]], Awaitable[None]] | None = None,
         layout: str = "{artist}/{album}{album_year}/{trackpad}{title}{ext}",
         multidisc: str = "flat",
         dedup: Callable[[FileTags], Awaitable[bool]] | None = None,
@@ -236,14 +236,17 @@ class InboxImporter:
 
     async def sweep(self) -> int:
         imported = 0
+        imported_tracks: list[str] = []
         for path in self._ready_files():
             self._seen.pop(path, None)
             tags = await asyncio.to_thread(read_tags, path)
+            matched_track: Track | None = None
             if tags and tags.complete:
                 # Enrich from the source's metadata before the move, so the library
                 # only ever sees the finished, fully tagged file.
                 track = await self._match_track(tags)
                 if track is not None:
+                    matched_track = track
                     meta = _enrichment_meta(track)
                     tagged: bool = await asyncio.to_thread(write_full_tags, path, meta)
                     if tagged:
@@ -270,11 +273,13 @@ class InboxImporter:
             await self._record(path, tags, outcome)
             if outcome.status == "imported":
                 imported += 1
+                if matched_track is not None:
+                    imported_tracks.append(matched_track.source_id)
                 await asyncio.to_thread(self._carry_cover, path.parent, outcome.dest)
         if imported:
             await asyncio.to_thread(self._tidy)
             if self.after_import:
-                await self.after_import(imported)
+                await self.after_import(imported, imported_tracks)
         return imported
 
     def import_file(self, path: Path, tags: FileTags | None = None) -> ImportOutcome:

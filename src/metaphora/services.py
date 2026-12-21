@@ -24,7 +24,7 @@ from metaphora.core.schedule import Scheduler
 from metaphora.core.settings_store import SettingsStore, env_defaults
 from metaphora.core.sync import AlreadyRunning, SyncEngine
 from metaphora.db.engine import Database, DbKeyValueStore, migrate
-from metaphora.db.tables import Run, utcnow
+from metaphora.db.tables import Playlist, PlaylistTrack, Run, utcnow
 from metaphora.security import SecretBox, resolve_secret_key
 
 log = logging.getLogger(__name__)
@@ -223,8 +223,8 @@ class Services:
     async def _startup_sync(self) -> None:
         await self.run_sync("startup")
 
-    async def _after_import(self, count: int) -> None:
-        """New files landed: rescan the library, wait for it, then match again."""
+    async def _after_import(self, count: int, track_ids: list[str] | None = None) -> None:
+        """New files landed: rescan the library, then re-match the playlists they belong to."""
         if self.target is None or self._import_sync_pending:
             return
         self._import_sync_pending = True
@@ -239,8 +239,29 @@ class Services:
                 if self.engine is None or not self.engine.running:
                     break
                 await asyncio.sleep(10)
-            log.info("%d new file(s) imported; matching again.", count)
-            await self.run_sync("import")
+            affected: set[str] = set()
+            if track_ids:
+                async with self.db.session() as s:
+                    rows = await s.scalars(
+                        select(PlaylistTrack.playlist_id)
+                        .join(Playlist, Playlist.source_id == PlaylistTrack.playlist_id)
+                        .where(
+                            PlaylistTrack.track_id.in_(track_ids),
+                            Playlist.enabled.is_(True),
+                            Playlist.present.is_(True),
+                        )
+                        .distinct()
+                    )
+                    affected = set(rows.all())
+            if affected:
+                log.info(
+                    "%d new file(s) imported; matching again (%d playlist(s)).",
+                    count,
+                    len(affected),
+                )
+            else:
+                log.info("%d new file(s) imported; matching again.", count)
+            await self.run_sync("import", affected or None)
         except Exception:
             log.exception("Rescan after import failed")
         finally:
