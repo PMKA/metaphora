@@ -27,15 +27,28 @@ EXTRA = [
 ]
 
 
-def make(root: Path, title: str, artist: str, album: str, secs: int, isrc: str | None, n: int) -> None:
+def make(
+    root: Path, title: str, artist: str, album: str, secs: int, isrc: str | None, n: int
+) -> None:
     folder = root / artist.split(" feat. ")[0] / album
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{n:02d} {title}.flac".replace("/", "_")
     if path.exists():
         return
     subprocess.run(
-        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
-         "-t", str(secs), "-y", str(path)],
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=8000:cl=mono",
+            "-t",
+            str(secs),
+            "-y",
+            str(path),
+        ],
         check=True,
     )
     f = FLAC(path)
@@ -56,8 +69,15 @@ def main(root: Path) -> None:
                 continue
             seen.add((title, artist))
             n += 1
-            make(root, VARIANTS.get(title, title) if mode != "same" else title, artist, album,
-                 secs + (1 if mode == "variant" else 0), isrc, n)
+            make(
+                root,
+                VARIANTS.get(title, title) if mode != "same" else title,
+                artist,
+                album,
+                secs + (1 if mode == "variant" else 0),
+                isrc,
+                n,
+            )
     for title, artist, album, secs in EXTRA:
         n += 1
         make(root, title, artist, album, secs, None, n)
