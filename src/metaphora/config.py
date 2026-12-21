@@ -105,6 +105,15 @@ class Settings(BaseSettings):
     download_enabled: bool = Field(
         default=True, description="Master switch for downloading missing tracks from Spotify."
     )
+    download_workers: int = Field(
+        default=1, ge=1, le=3, description="Concurrent download jobs (each uses ~440-600 MB)."
+    )
+    download_gap_seconds: float = Field(
+        default=2.5, ge=0, le=60, description="Pause between download jobs to pace Spotify."
+    )
+    download_auto_limit: int = Field(
+        default=50, ge=0, description="Max tracks auto-queued per sync; 0 means unlimited."
+    )
     download_quality: Literal["best", "flac", "ogg320", "ogg160", "aac"] = Field(
         default="flac", description="Default quality tier for downloads."
     )

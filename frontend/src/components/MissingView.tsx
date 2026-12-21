@@ -111,6 +111,42 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                   />{" "}
                   auto-download after each sync
                 </label>
+                {settings.data?.auto && (
+                  <label className="faint" style={{ marginLeft: 8 }}>
+                    {" "}
+                    max{" "}
+                    <input
+                      type="number"
+                      className="field num-in"
+                      min={0}
+                      max={5000}
+                      value={settings.data.max_auto}
+                      onChange={async (e) => {
+                        const value = Math.max(0, Number(e.target.value) || 0);
+                        await api.setDownloadSettings({ max_auto: value });
+                        settings.reload();
+                      }}
+                    />{" "}
+                    per sync
+                  </label>
+                )}
+                <label className="faint" style={{ marginLeft: 8 }}>
+                  {" "}
+                  <input
+                    type="number"
+                    className="field num-in"
+                    min={1}
+                    max={3}
+                    title="Concurrent downloads (the VM allows up to 3)"
+                    value={settings.data?.workers ?? 1}
+                    onChange={async (e) => {
+                      const value = Math.min(3, Math.max(1, Number(e.target.value) || 1));
+                      await api.setDownloadSettings({ workers: value });
+                      settings.reload();
+                    }}
+                  />{" "}
+                  at a time
+                </label>
               </>
             )}
             {dlEnabled && settings.data && !settings.data.healthy && (

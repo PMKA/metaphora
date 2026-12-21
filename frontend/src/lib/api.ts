@@ -126,6 +126,9 @@ export type DownloadSettings = {
   enabled: boolean;
   healthy: boolean;
   qualities: string[];
+  workers: number;
+  max_auto: number;
+  gap_seconds: number;
 };
 
 export type AuthState = {
@@ -277,6 +280,6 @@ export const api = {
   downloadQueue: (body: { track_ids?: string[]; playlist_ids?: string[]; quality?: string }) =>
     call<{ queued: number }>("POST", "/downloads", body),
   downloadSettings: () => call<DownloadSettings>("GET", "/downloads/settings"),
-  setDownloadSettings: (s: { quality?: string; auto?: boolean }) =>
+  setDownloadSettings: (s: { quality?: string; auto?: boolean; workers?: number; max_auto?: number }) =>
     call<DownloadSettings>("PUT", "/downloads/settings", s),
 };

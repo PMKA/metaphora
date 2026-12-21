@@ -70,12 +70,16 @@ DEFAULT_BIN = default_bin_path()
 
 
 class Downloader:
+    MAX_WORKERS = 3
+
     def __init__(self, db: Database, settings: Settings) -> None:
         self.db = db
         self.settings = settings
-        self._task: asyncio.Task[None] | None = None
+        self._tasks: list[asyncio.Task[None]] = []
         self._waking = asyncio.Event()
         self._stop = asyncio.Event()
+        self._claim_lock = asyncio.Lock()
+        self._claimed_files: set[str] = set()
 
     # -- availability ---------------------------------------------------------
 
@@ -111,21 +115,32 @@ class Downloader:
         if not self.enabled:
             return
         self._stop.clear()
-        self._task = asyncio.create_task(self._worker(), name="downloads")
+        self._tasks = [
+            asyncio.create_task(self._worker(i), name=f"downloads-{i}")
+            for i in range(self.MAX_WORKERS)
+        ]
 
     async def stop(self) -> None:
         self._stop.set()
         self._waking.set()
-        if self._task:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._task
+        for task in self._tasks:
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks = []
 
     def wake(self) -> None:
         self._waking.set()
 
     # -- queue ----------------------------------------------------------------
 
-    async def enqueue(self, track_ids: list[str], quality: str | None = None) -> int:
+    async def enqueue(
+        self,
+        track_ids: list[str],
+        quality: str | None = None,
+        *,
+        limit: int | None = None,
+    ) -> int:
         """Queue tracks for download. Returns how many were newly queued."""
         if quality not in QUALITIES:
             quality = await self.current_quality()
@@ -137,6 +152,8 @@ class Downloader:
                 .all()
             )
             for t in rows:
+                if limit is not None and added >= limit:
+                    break
                 if not t.url:
                     continue
                 existing = await s.get(Download, t.source_id)
@@ -178,7 +195,39 @@ class Downloader:
                 .scalars()
                 .all()
             )
-        return await self.enqueue(list(rows))
+        cap = await self.current_auto_limit()
+        return await self.enqueue(list(rows), limit=cap if cap > 0 else None)
+
+    async def current_workers(self) -> int:
+        from metaphora.db.engine import DbKeyValueStore
+
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get("workers")
+        try:
+            value = int(stored) if stored is not None else self.settings.download_workers
+        except ValueError:
+            value = self.settings.download_workers
+        return max(1, min(self.MAX_WORKERS, value))
+
+    async def set_workers(self, workers: int) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        await DbKeyValueStore(self.db, prefix="dl:").set(
+            "workers", str(max(1, min(self.MAX_WORKERS, workers)))
+        )
+
+    async def current_auto_limit(self) -> int:
+        from metaphora.db.engine import DbKeyValueStore
+
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get("auto_limit")
+        try:
+            return max(0, int(stored)) if stored is not None else self.settings.download_auto_limit
+        except ValueError:
+            return self.settings.download_auto_limit
+
+    async def set_auto_limit(self, limit: int) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        await DbKeyValueStore(self.db, prefix="dl:").set("auto_limit", str(max(0, limit)))
 
     async def current_quality(self) -> str:
         from metaphora.db.engine import DbKeyValueStore
@@ -219,18 +268,28 @@ class Downloader:
 
     # -- worker ---------------------------------------------------------------
 
-    async def _worker(self) -> None:
+    async def _worker(self, index: int) -> None:
         while not self._stop.is_set():
-            self._waking.clear()
+            if index >= await self.current_workers():
+                await asyncio.sleep(0.5)
+                continue
             job = await self._next_job()
             if job is None:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._waking.wait(), timeout=30)
+                await asyncio.sleep(0.25)
                 continue
-            await self._run_job(job)
+            try:
+                await self._run_job(job)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # one bad job must not take the pool down
+                log.exception("Download worker failed")
+                await self._finish(job, "failed", error=f"{exc.__class__.__name__}: {exc}")
+            gap = self.settings.download_gap_seconds
+            if gap > 0:
+                await asyncio.sleep(gap)
 
     async def _next_job(self) -> Download | None:
-        async with self.db.session() as s:
+        async with self._claim_lock, self.db.session() as s:
             row = await s.scalar(
                 select(Download)
                 .where(Download.status == "queued")
@@ -330,7 +389,7 @@ class Downloader:
                 return
             await self._finish(job, "failed", error=detail)
             return
-        newest = self._newest_in_inbox()
+        newest = self._find_output(job)
         if newest is None:
             await self._finish(job, "failed", error="binary finished but produced no file")
             return
@@ -378,6 +437,24 @@ class Downloader:
             if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part")
         ]
         return max(files, key=lambda p: p.stat().st_mtime, default=None)
+
+    def _find_output(self, job: Download) -> Path | None:
+        """Pick the file this job produced, even when several workers finish together."""
+        assert self.settings.inbox_dir is not None
+        files = [
+            p
+            for p in self.settings.inbox_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part")
+        ]
+        unclaimed = [p for p in files if p.name not in self._claimed_files]
+        pool = unclaimed or files
+        if not pool:
+            return None
+        match = job.title.casefold()
+        titled = [p for p in pool if match and match in p.name.casefold()]
+        picked = max(titled or pool, key=lambda p: p.stat().st_mtime)
+        self._claimed_files.add(picked.name)
+        return picked
 
     async def _finish(
         self,

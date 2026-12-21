@@ -563,6 +563,9 @@ async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
         enabled=svc.settings.download_enabled,
         healthy=dl.healthy() if dl else False,
         qualities=list(QUALITIES),
+        workers=await dl.current_workers() if dl else svc.settings.download_workers,
+        max_auto=await dl.current_auto_limit() if dl else svc.settings.download_auto_limit,
+        gap_seconds=svc.settings.download_gap_seconds,
     )
 
 
@@ -573,6 +576,10 @@ async def put_download_settings(body: S.DownloadSettingsIn, svc: Svc) -> S.Downl
         await dl.set_quality(body.quality)
     if body.auto is not None:
         await dl.set_auto(body.auto)
+    if body.workers is not None:
+        await dl.set_workers(body.workers)
+    if body.max_auto is not None:
+        await dl.set_auto_limit(body.max_auto)
     return await download_settings(svc)
 
 

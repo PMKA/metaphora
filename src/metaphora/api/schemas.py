@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class PluginInfo(BaseModel):
@@ -138,11 +138,16 @@ class DownloadSettingsOut(BaseModel):
     enabled: bool
     healthy: bool
     qualities: list[str]
+    workers: int
+    max_auto: int
+    gap_seconds: float
 
 
 class DownloadSettingsIn(BaseModel):
     quality: Literal["best", "flac", "ogg320", "ogg160", "aac"] | None = None
     auto: bool | None = None
+    workers: int | None = Field(default=None, ge=1, le=3)
+    max_auto: int | None = Field(default=None, ge=0)
 
 
 class RunOut(BaseModel):

@@ -31,6 +31,7 @@ def make_settings(tmp_path: Path) -> Settings:
         inbox_dir=tmp_path / "inbox",
         library_dir=tmp_path / "library",
         download_bin=bin_path,
+        download_gap_seconds=0,
     )
 
 
@@ -237,6 +238,75 @@ async def test_progress_tracks_part_size_bitrate_and_estimate(db: Database, tmp_
     assert job.bytes_total_est == 2_000_000
     assert job.bitrate == 1_000_000
     await dl.stop()
+
+
+CONCURRENT_BIN = """#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) url="$1"; shift ;;
+  esac
+done
+mkdir -p "$out"
+name="${url##*/}"
+touch "$out/active-$name"
+n=$(ls "$out"/active-* 2>/dev/null | wc -l | tr -d ' ')
+if [ "$n" -gt "$(cat "$out/max" 2>/dev/null || echo 0)" ]; then echo "$n" > "$out/max"; fi
+sleep 1
+rm -f "$out/active-$name"
+echo fake > "$out/Fake Artist - $name.flac"
+"""
+
+
+async def test_worker_pool_runs_configured_number_concurrently(
+    db: Database, tmp_path: Path
+) -> None:
+    script = tmp_path / "concurrent-bin"
+    script.write_text(CONCURRENT_BIN)
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    settings = make_settings(tmp_path)
+    settings.download_bin = script
+    async with db.session() as s:
+        for name in ("t1", "t2"):
+            s.add(
+                Track(
+                    source_id=name,
+                    title=name,
+                    artists=["Fake Artist"],
+                    url=f"https://open.spotify.com/track/{name}",
+                )
+            )
+    dl = Downloader(db, settings)
+    await dl.set_workers(2)
+    assert await dl.current_workers() == 2
+    await dl.enqueue(["t1", "t2"], quality="flac")
+    await dl.start()
+    await wait_for(db, "t1", "done")
+    await wait_for(db, "t2", "done")
+    assert int((settings.inbox_dir / "max").read_text()) >= 2
+    await dl.stop()
+
+
+async def test_auto_download_respects_per_sync_cap(db: Database, tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    settings.download_bin = tmp_path / "unused"
+    async with db.session() as s:
+        for name in ("t1", "t2", "t3"):
+            s.add(
+                Track(
+                    source_id=name,
+                    title=name,
+                    artists=["Band"],
+                    url=f"https://open.spotify.com/track/{name}",
+                )
+            )
+    dl = Downloader(db, settings)
+    await dl.set_auto_limit(2)
+    assert await dl.current_auto_limit() == 2
+    assert await dl.enqueue_missing() == 2
+    assert await dl.current_workers() == 1
 
 
 def test_default_bin_path_in_non_editable_install(tmp_path: Path) -> None:
