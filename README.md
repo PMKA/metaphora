@@ -32,7 +32,7 @@ Metaphora can also download missing tracks from Spotify itself (bundled spotify-
 
 On first start the log prints a one-time, short-lived setup token (only while no user exists). Open the UI, enter that token and create the admin account, enrol an authenticator app (TOTP, 6 digits / 30 s), and save the recovery codes shown once. After that, sign-in is password + TOTP, with a session cookie, CSRF protection and logout on the Account tab; there is no HTTP Basic auth any more. The Account tab also changes the password and resets the authenticator or recovery codes.
 
-Spotify and Navidrome credentials can be entered in the Setup tab (stored in the database, secrets encrypted with `METAPHORA_SECRET_KEY`); environment variables still work as a default. Blank env values are ignored. If the key is lost, stored credentials simply need re-entering; the library and database are untouched.
+Spotify and Navidrome credentials can be entered in the Setup tab (stored in the database, secrets encrypted with `METAPHORA_SECRET_KEY`); environment variables still work as a default. Blank env values are ignored. If the key is lost, stored credentials simply need re-entering; the library and database are untouched. The Setup tab also edits the import filing layout, multi-disc mode, optional subfolder and Navidrome dedup, with a live path preview (the inbox/library mount paths themselves stay in the container environment).
 
 ## Quick start
 

@@ -129,6 +129,11 @@ class Services:
         """Re-apply DB overrides over env defaults and reload plugins without a restart."""
         await self.settings_store.apply(self.settings)
         self._load_plugins()
+        if self.importer is not None:
+            s = self.settings
+            self.importer.layout = s.import_layout
+            self.importer.multidisc = s.import_multidisc
+            self.importer.subdir = s.import_subdir
 
     async def stop(self) -> None:
         if self.importer:

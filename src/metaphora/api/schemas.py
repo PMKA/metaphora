@@ -258,6 +258,10 @@ class SettingsOut(BaseModel):
     navidrome_user: str | None
     navidrome_password_set: bool
     secret_key_source: str
+    import_layout: str
+    import_multidisc: Literal["flat", "subfolder"]
+    import_subdir: str
+    import_nd_dedup: bool
 
 
 class SettingsIn(BaseModel):
@@ -265,3 +269,17 @@ class SettingsIn(BaseModel):
     navidrome_url: str | None = None
     navidrome_user: str | None = None
     navidrome_password: str | None = None
+    import_layout: str | None = None
+    import_multidisc: Literal["flat", "subfolder"] | None = None
+    import_subdir: str | None = None
+    import_nd_dedup: bool | None = None
+
+
+class ImportPreviewIn(BaseModel):
+    layout: str | None = None
+    multidisc: Literal["flat", "subfolder"] | None = None
+    subdir: str | None = None
+
+
+class ImportPreviewOut(BaseModel):
+    path: str

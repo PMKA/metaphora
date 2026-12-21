@@ -156,6 +156,10 @@ export type UiSettings = {
   navidrome_user: string | null;
   navidrome_password_set: boolean;
   secret_key_source: string;
+  import_layout: string;
+  import_multidisc: "flat" | "subfolder";
+  import_subdir: string;
+  import_nd_dedup: boolean;
 };
 
 let csrfToken: string | null = null;
@@ -234,7 +238,16 @@ export const api = {
     navidrome_url?: string;
     navidrome_user?: string;
     navidrome_password?: string;
+    import_layout?: string;
+    import_multidisc?: "flat" | "subfolder";
+    import_subdir?: string;
+    import_nd_dedup?: boolean;
   }) => call<UiSettings>("PUT", "/settings", body),
+  importPreview: (body: {
+    layout?: string;
+    multidisc?: "flat" | "subfolder";
+    subdir?: string;
+  }) => call<{ path: string }>("POST", "/settings/import-preview", body),
   status: () => call<Status>("GET", "/status"),
   playlists: () => call<Playlist[]>("GET", "/playlists"),
   refreshPlaylists: () => call<Playlist[]>("POST", "/playlists/refresh"),

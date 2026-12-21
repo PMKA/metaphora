@@ -290,6 +290,66 @@ def test_settings_ui_overrides_env_and_encrypts_password(tmp_path: Path) -> None
         assert cleared.json()["spotify_client_id"] is None
 
 
+def test_import_layout_settings_and_preview(tmp_path: Path) -> None:
+    with make_app(tmp_path) as client:
+        csrf = setup_and_login(client)["csrf_token"]
+        headers = {"X-CSRF-Token": str(csrf)}
+        assert client.get("/api/settings").json()["import_multidisc"] == "flat"
+
+        preview = client.post(
+            "/api/settings/import-preview",
+            json={
+                "layout": "{artist}/{album}/{trackpad}{title}{ext}",
+                "multidisc": "flat",
+                "subdir": "",
+            },
+            headers=headers,
+        )
+        assert preview.status_code == 200, preview.text
+        assert (
+            preview.json()["path"]
+            == "Florence + The Machine/Beware of the Dogs/03 Beware of Dogs.flac"
+        )
+
+        subfolder = client.post(
+            "/api/settings/import-preview",
+            json={
+                "layout": "{artist}/{album}/{trackpad}{title}{ext}",
+                "multidisc": "subfolder",
+                "subdir": "",
+            },
+            headers=headers,
+        )
+        assert "CD2/" in subfolder.json()["path"]
+
+        saved = client.put(
+            "/api/settings",
+            json={
+                "import_layout": "{artist}/{album}/{title}{ext}",
+                "import_multidisc": "subfolder",
+                "import_subdir": "Imported",
+                "import_nd_dedup": False,
+            },
+            headers=headers,
+        )
+        assert saved.status_code == 200, saved.text
+        body = saved.json()
+        assert body["import_layout"] == "{artist}/{album}/{title}{ext}"
+        assert body["import_multidisc"] == "subfolder"
+        assert body["import_subdir"] == "Imported"
+        assert body["import_nd_dedup"] is False
+        svc = client.app.state.services
+        assert svc.settings.import_layout == "{artist}/{album}/{title}{ext}"
+        assert svc.settings.import_nd_dedup is False
+
+        current = client.post("/api/settings/import-preview", json={}, headers=headers)
+        assert current.json()["path"] == (
+            "Imported/Florence + The Machine/Beware of the Dogs/CD2/Beware of Dogs.flac"
+        )
+        empty = client.put("/api/settings", json={"import_layout": "  "}, headers=headers)
+        assert empty.status_code == 400
+
+
 def test_blank_env_values_are_treated_as_unset(tmp_path: Path) -> None:
     settings = Settings(  # type: ignore[call-arg]
         data_dir=tmp_path,

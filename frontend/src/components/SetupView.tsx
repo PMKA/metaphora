@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type Status } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 
@@ -13,6 +13,13 @@ export function SetupView({ status, onChange }: { status: Status; onChange: () =
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [pasted, setPasted] = useState("");
   const [pasteMsg, setPasteMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [layout, setLayout] = useState("{artist}/{album}{album_year}/{trackpad}{title}{ext}");
+  const [multidisc, setMultidisc] = useState<"flat" | "subfolder">("flat");
+  const [subdir, setSubdir] = useState("");
+  const [dedup, setDedup] = useState(true);
+  const [preview, setPreview] = useState<string | null>(null);
+  const [previewErr, setPreviewErr] = useState<string | null>(null);
+  const previewTimer = useRef<number | null>(null);
 
   useEffect(() => {
     const data = settings.data;
@@ -21,13 +28,43 @@ export function SetupView({ status, onChange }: { status: Status; onChange: () =
     setNdUrl(data.navidrome_url ?? "");
     setNdUser(data.navidrome_user ?? "");
     setNdPass("");
+    setLayout(data.import_layout);
+    setMultidisc(data.import_multidisc);
+    setSubdir(data.import_subdir);
+    setDedup(data.import_nd_dedup);
   }, [settings.data]);
+
+  useEffect(() => {
+    if (previewTimer.current) window.clearTimeout(previewTimer.current);
+    previewTimer.current = window.setTimeout(async () => {
+      if (!layout.trim()) {
+        setPreview(null);
+        setPreviewErr("Layout cannot be empty");
+        return;
+      }
+      try {
+        const result = await api.importPreview({ layout, multidisc, subdir });
+        setPreview(result.path);
+        setPreviewErr(null);
+      } catch (err) {
+        setPreview(null);
+        setPreviewErr(err instanceof Error ? err.message : String(err));
+      }
+    }, 250);
+    return () => {
+      if (previewTimer.current) window.clearTimeout(previewTimer.current);
+    };
+  }, [layout, multidisc, subdir]);
 
   const save = async (body: {
     spotify_client_id?: string;
     navidrome_url?: string;
     navidrome_user?: string;
     navidrome_password?: string;
+    import_layout?: string;
+    import_multidisc?: "flat" | "subfolder";
+    import_subdir?: string;
+    import_nd_dedup?: boolean;
   }) => {
     setMsg(null);
     try {
@@ -220,17 +257,83 @@ export function SetupView({ status, onChange }: { status: Status; onChange: () =
           </p>
 
           <hr className="rule" />
-          <h2 className="page-title">
-            Import folder ·{" "}
+          <h2 className="page-title">Import folder</h2>
+          <p>
+            Downloads and inbox drops are staged in the inbox folder, then filed into the library
+            using this layout. Placeholders:{" "}
+            <code>{"{artist} {album} {year} {album_year} {track} {trackpad} {disc} {title} {ext}"}</code>
+            .
+          </p>
+          <form
+            className="form-stack"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await save({
+                import_layout: layout.trim(),
+                import_multidisc: multidisc,
+                import_subdir: subdir.trim(),
+                import_nd_dedup: dedup,
+              });
+            }}
+          >
+            <label className="form-label">
+              Path layout (under the library folder)
+              <input
+                className="field"
+                autoComplete="off"
+                value={layout}
+                onChange={(e) => setLayout(e.target.value)}
+                placeholder="{artist}/{album}/{title}{ext}"
+                required
+              />
+            </label>
+            <div className="form-label">
+              Example for a track in a multi-disc album (disc 2, track 3, 2019):
+              <code className="preview-path">
+                {previewErr ? previewErr : preview ? `Music/Albums/${preview}` : "…"}
+              </code>
+            </div>
+            <label className="form-label">
+              Multi-disc albums
+              <select
+                className="field"
+                value={multidisc}
+                onChange={(e) => setMultidisc(e.target.value as "flat" | "subfolder")}
+              >
+                <option value="flat">flat (keep disc numbers in layout placeholders)</option>
+                <option value="subfolder">CDn subfolder for disc 2+</option>
+              </select>
+            </label>
+            <label className="form-label">
+              Optional subfolder under the library (e.g. Imported)
+              <input
+                className="field"
+                autoComplete="off"
+                value={subdir}
+                onChange={(e) => setSubdir(e.target.value)}
+                placeholder=""
+              />
+            </label>
+            <label className="toggle" style={{ margin: "12px 0 0", marginLeft: 0 }}>
+              <input
+                type="checkbox"
+                checked={dedup}
+                onChange={(e) => setDedup(e.target.checked)}
+              />{" "}
+              Skip files already in the Navidrome library (ISRC, then title+artist+album)
+            </label>
+            <button className="btn primary" disabled={!layout.trim()}>
+              Save import settings
+            </button>
+          </form>
+          <p className="dim" style={{ fontSize: "var(--f-xs)" }}>
+            Import folder is currently{" "}
             {status.import_enabled ? (
               <span className="status-ok">on</span>
             ) : (
-              <span className="dim">off</span>
+              <span className="dim">off (set METAPHORA_INBOX_DIR / METAPHORA_LIBRARY_DIR)</span>
             )}
-          </h2>
-          <p>
-            Set <code>METAPHORA_INBOX_DIR</code> and <code>METAPHORA_LIBRARY_DIR</code> to have new
-            files filed into your library and matched automatically.
+            . The inbox/library mount paths themselves stay in the container environment.
           </p>
           <p className="dim" style={{ fontSize: "var(--f-xs)" }}>
             Metaphora {status.version}

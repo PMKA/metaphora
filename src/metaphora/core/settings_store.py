@@ -14,8 +14,19 @@ from metaphora.security import SecretBox
 
 log = logging.getLogger(__name__)
 
-MANAGED_KEYS = ("spotify_client_id", "navidrome_url", "navidrome_user", "navidrome_password")
+MANAGED_KEYS = (
+    "spotify_client_id",
+    "navidrome_url",
+    "navidrome_user",
+    "navidrome_password",
+    "import_layout",
+    "import_multidisc",
+    "import_subdir",
+    "import_nd_dedup",
+)
 SECRET_KEYS = frozenset({"navidrome_password"})
+BOOL_KEYS = frozenset({"import_nd_dedup"})
+DEFAULT_LAYOUT = "{artist}/{album}{album_year}/{trackpad}{title}{ext}"
 
 
 def env_defaults(settings: Any) -> dict[str, str]:
@@ -24,6 +35,8 @@ def env_defaults(settings: Any) -> dict[str, str]:
         value = getattr(settings, key)
         if isinstance(value, SecretStr):
             out[key] = value.get_secret_value()
+        elif isinstance(value, bool):
+            out[key] = "true" if value else "false"
         elif isinstance(value, str):
             out[key] = value
         else:
@@ -67,6 +80,14 @@ class SettingsStore:
                 value = value.rstrip("/")
             if key in SECRET_KEYS:
                 setattr(settings, key, SecretStr(value) if value else None)
+            elif key in BOOL_KEYS:
+                setattr(settings, key, value.lower() in ("1", "true", "yes", "on"))
+            elif key == "import_layout":
+                setattr(settings, key, value or DEFAULT_LAYOUT)
+            elif key == "import_multidisc":
+                setattr(settings, key, value if value in ("flat", "subfolder") else "flat")
+            elif key == "import_subdir":
+                setattr(settings, key, value)
             else:
                 setattr(settings, key, value or None)
         return overrides
@@ -74,6 +95,8 @@ class SettingsStore:
     async def set(self, key: str, value: str) -> None:
         if key not in MANAGED_KEYS:
             raise ValueError(f"Unknown setting {key}")
+        if key == "import_multidisc" and value not in ("", "flat", "subfolder"):
+            raise ValueError("import_multidisc must be flat or subfolder")
         async with self.db.session() as s:
             row = await s.get(Setting, key)
             if value == "":

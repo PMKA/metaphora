@@ -767,6 +767,10 @@ def _settings_out(svc: Services) -> S.SettingsOut:
         navidrome_user=s.navidrome_user,
         navidrome_password_set=bool(s.navidrome_password),
         secret_key_source=svc.secret_key_source,
+        import_layout=s.import_layout,
+        import_multidisc=s.import_multidisc,
+        import_subdir=s.import_subdir,
+        import_nd_dedup=s.import_nd_dedup,
     )
 
 
@@ -781,10 +785,42 @@ async def put_settings(body: S.SettingsIn, svc: Svc) -> S.SettingsOut:
     for key, raw in data.items():
         if raw is None:
             continue
+        if key == "import_nd_dedup":
+            assert isinstance(raw, bool)
+            await svc.settings_store.set(key, "true" if raw else "false")
+            continue
         assert isinstance(raw, str)
         value = raw if key == "navidrome_password" else raw.strip()
-        if key != "navidrome_password" and not value:
-            value = ""
+        if key == "import_layout" and not value:
+            raise HTTPException(400, "Layout cannot be empty")
         await svc.settings_store.set(key, value)
     await svc.reload_settings()
     return _settings_out(svc)
+
+
+@router.post("/settings/import-preview", response_model=S.ImportPreviewOut)
+async def import_preview(body: S.ImportPreviewIn, svc: Svc) -> S.ImportPreviewOut:
+    from pathlib import Path
+
+    from metaphora.acquire.inbox import destination
+    from metaphora.acquire.tags import FileTags
+
+    s = svc.settings
+    layout = (body.layout if body.layout is not None else s.import_layout).strip()
+    if not layout:
+        raise HTTPException(400, "Layout cannot be empty")
+    multidisc = body.multidisc or s.import_multidisc
+    subdir = body.subdir if body.subdir is not None else s.import_subdir
+    sample = FileTags(
+        title="Beware of Dogs",
+        artist="Florence + The Machine",
+        album_artist="Florence + The Machine",
+        album="Beware of the Dogs",
+        track=3,
+        disc=2 if multidisc == "subfolder" else 1,
+        year="2019",
+    )
+    dest = destination(
+        Path(""), subdir.strip(), sample, ".flac", layout=layout, multidisc=multidisc, reuse=False
+    )
+    return S.ImportPreviewOut(path=dest.as_posix())
