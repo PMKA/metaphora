@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { api, type Run } from "../lib/api";
+import { api, type Run, type Schedule } from "../lib/api";
+import { summary } from "./ScheduleControl";
 import { useAsync } from "../lib/useAsync";
 import { when } from "../lib/format";
 
-export function RunsView({ running }: { running: boolean }) {
+export function RunsView({ running, schedule }: { running: boolean; schedule: Schedule | null }) {
   const runs = useAsync(api.runs, [running], running ? 3000 : undefined);
   const [open, setOpen] = useState<Run | null>(null);
 
@@ -12,7 +13,10 @@ export function RunsView({ running }: { running: boolean }) {
       <main className="main">
         <div className="page">
           <h1 className="page-title">Sync history</h1>
-          <p className="page-sub">Each run reads Spotify, matches against Navidrome and writes only what changed.</p>
+          <p className="page-sub">
+            Each run reads Spotify, matches against Navidrome and writes only what changed.
+            {schedule && ` Schedule: ${summary(schedule)} Change it from the top bar.`}
+          </p>
           <table className="tbl">
             <thead>
               <tr>

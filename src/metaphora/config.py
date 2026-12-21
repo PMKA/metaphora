@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from metaphora.core.schedule import Schedule
 
 DEFAULT_STORE_LINKS = {
     "Qobuz": "https://www.qobuz.com/search?q={query}",
@@ -53,7 +56,16 @@ class Settings(BaseSettings):
 
     # Sync
     sync_interval_minutes: int = Field(
-        default=360, ge=0, description="0 turns scheduled syncs off."
+        default=360,
+        ge=0,
+        description="Starting schedule: minutes between syncs, 0 for off. Change it in the UI.",
+    )
+    sync_times: str = Field(
+        default="", description="Starting schedule as times of day, e.g. '03:00,15:30'."
+    )
+    timezone: str = Field(
+        default_factory=lambda: os.environ.get("TZ") or "UTC",
+        description="Time zone for daily sync times. Defaults to TZ.",
     )
     sync_on_start: bool = False
     fuzzy_min_score: float = 90.0
@@ -79,6 +91,14 @@ class Settings(BaseSettings):
     @classmethod
     def _no_trailing_slash(cls, v: str | None) -> str | None:
         return v.rstrip("/") if v else v
+
+    def default_schedule(self) -> Schedule:
+        if self.sync_times.strip():
+            times = tuple(t for t in self.sync_times.replace(" ", "").split(",") if t)
+            return Schedule("daily", self.sync_interval_minutes or 360, times, self.timezone)
+        if self.sync_interval_minutes > 0:
+            return Schedule("interval", self.sync_interval_minutes, (), self.timezone)
+        return Schedule("off", 360, (), self.timezone)
 
     @property
     def db_path(self) -> Path:

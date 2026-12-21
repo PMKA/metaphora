@@ -53,7 +53,7 @@ class NavidromeTarget:
 
     async def status(self) -> PluginStatus:
         try:
-            body = await self.subsonic.call("ping")
+            body = await self.subsonic.call("ping", attempts=1)
         except (HttpError, httpx.HTTPError) as exc:
             return PluginStatus(False, str(exc))
         version = body.get("serverVersion") or body.get("version", "")

@@ -10,6 +10,7 @@ services:
       - "8484:8484"
     env_file: .env
     environment:
+      TZ: ${TZ:-UTC}
       METAPHORA_INBOX_DIR: /inbox
       METAPHORA_LIBRARY_DIR: /music
     volumes:

@@ -15,6 +15,7 @@ from metaphora.acquire.links import store_links
 from metaphora.api import schemas as S
 from metaphora.core.http import HttpError
 from metaphora.core.models import SourceTrack
+from metaphora.core.schedule import Schedule, ScheduleError, Scheduler
 from metaphora.db.tables import Import, Override, Playlist, PlaylistTrack, Run, Track
 from metaphora.services import Services
 from metaphora.sources.spotify import NotConnected, SpotifySource
@@ -64,8 +65,8 @@ async def status(svc: Svc) -> S.Status:
         sync=S.SyncInfo(
             running=bool(eng and eng.running),
             current_run=eng.current_run if eng else None,
-            next_run_at=svc.next_run_at,
-            interval_minutes=s.sync_interval_minutes,
+            progress=S.SyncProgress(**eng.progress) if eng and eng.progress else None,
+            schedule=await _schedule_out(svc) if svc.scheduler else None,
         ),
         import_enabled=svc.importer is not None,
         lidarr_enabled=svc.lidarr is not None,
@@ -309,6 +310,56 @@ async def library_search(svc: Svc, q: Annotated[str, Query(min_length=2)]) -> li
         )
         for h in hits
     ]
+
+
+# -- Schedule ------------------------------------------------------------------
+
+
+async def _schedule_out(svc: Services) -> S.ScheduleOut:
+    assert svc.scheduler is not None
+    sc = svc.scheduler.schedule
+    return S.ScheduleOut(
+        mode=sc.mode,
+        interval_minutes=sc.interval_minutes,
+        times=list(sc.times),
+        timezone=sc.timezone,
+        next_run_at=await svc.scheduler.compute_next(),
+    )
+
+
+def _scheduler(svc: Services) -> Scheduler:
+    if svc.scheduler is None:
+        raise HTTPException(400, "Connect a source and a target first.")
+    return svc.scheduler
+
+
+@router.get("/schedule", response_model=S.ScheduleOut)
+async def get_schedule(svc: Svc) -> S.ScheduleOut:
+    _scheduler(svc)
+    return await _schedule_out(svc)
+
+
+@router.put("/schedule", response_model=S.ScheduleOut)
+async def put_schedule(body: S.ScheduleIn, svc: Svc) -> S.ScheduleOut:
+    scheduler = _scheduler(svc)
+    try:
+        await scheduler.update(
+            Schedule(
+                body.mode,
+                body.interval_minutes,
+                tuple(body.times),
+                body.timezone or scheduler.schedule.timezone,
+            )
+        )
+    except ScheduleError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return await _schedule_out(svc)
+
+
+@router.delete("/schedule", response_model=S.ScheduleOut)
+async def reset_schedule(svc: Svc) -> S.ScheduleOut:
+    await _scheduler(svc).reset()
+    return await _schedule_out(svc)
 
 
 # -- Sync runs -----------------------------------------------------------------

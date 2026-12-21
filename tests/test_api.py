@@ -22,3 +22,26 @@ def test_password_protects_api(tmp_path: Path) -> None:
         assert client.get("/api/health").status_code == 200
         assert client.get("/api/status").status_code == 401
         assert client.get("/api/status", auth=("metaphora", "s3cret")).status_code == 200
+
+
+def test_schedule_api(tmp_path: Path) -> None:
+    settings = Settings(  # type: ignore[call-arg]
+        data_dir=tmp_path,
+        _env_file=None,
+        source="demo",
+        navidrome_url="http://nd.invalid",
+        navidrome_user="u",
+        navidrome_password="p",
+        timezone="Pacific/Auckland",
+    )
+    with TestClient(create_app(settings)) as client:
+        assert client.get("/api/schedule").json()["mode"] == "interval"
+        r = client.put("/api/schedule", json={"mode": "daily", "times": ["3:00", "18:30"]})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["times"] == ["03:00", "18:30"] and body["timezone"] == "Pacific/Auckland"
+        assert body["next_run_at"]
+        assert client.put("/api/schedule", json={"mode": "daily", "times": []}).status_code == 422
+        assert client.put("/api/schedule", json={"mode": "off"}).json()["next_run_at"] is None
+        assert client.get("/api/status").json()["sync"]["schedule"]["mode"] == "off"
+        assert client.delete("/api/schedule").json()["mode"] == "interval"

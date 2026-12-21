@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -14,11 +14,32 @@ class PluginInfo(BaseModel):
     account: str | None = None
 
 
+class ScheduleOut(BaseModel):
+    mode: Literal["off", "interval", "daily"]
+    interval_minutes: int
+    times: list[str]
+    timezone: str
+    next_run_at: datetime | None
+
+
+class ScheduleIn(BaseModel):
+    mode: Literal["off", "interval", "daily"]
+    interval_minutes: int = 360
+    times: list[str] = []
+    timezone: str | None = None
+
+
+class SyncProgress(BaseModel):
+    done: int
+    total: int
+    current: str
+
+
 class SyncInfo(BaseModel):
     running: bool
     current_run: int | None
-    next_run_at: datetime | None
-    interval_minutes: int
+    progress: SyncProgress | None
+    schedule: ScheduleOut | None
 
 
 class Status(BaseModel):
