@@ -258,6 +258,22 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
   .topbar .btn.quiet { padding: 0 6px; }
 }
 
+@media (max-width: 620px) {
+  /* Cards instead of tables: each row becomes its own block, no horizontal squeeze. */
+  .tbl thead { display: none; }
+  .tbl, .tbl tbody, .tbl tr, .tbl td { display: block; width: 100%; }
+  .tbl tr { padding: 10px 14px 8px; border-bottom: 1px solid var(--rule); }
+  .tbl tr:hover td { background: none; }
+  .tbl td { border: 0; padding: 2px 0; }
+  .tbl .first, .tbl .last { padding-left: 0; padding-right: 0; }
+  .tbl .num { text-align: left; width: auto; }
+  .tbl .num:empty { display: none; }
+  .tbl .hide-sm { display: none; }
+  .tbl .show-card { display: block; }
+  .tbl .ellip { max-width: none !important; white-space: normal; }
+  .tbl td:empty { display: none; }
+}
+
 @media (pointer: coarse) {
   .btn { min-height: 38px; }
   .nav button { min-height: 42px; }

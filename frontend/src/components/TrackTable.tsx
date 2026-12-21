@@ -45,6 +45,7 @@ export function TrackTable({
               <td className={numbered ? "" : "first"}>
                 <div className="t-title">{t.title}</div>
                 <div className="t-sub">{t.artists.join(", ")}</div>
+                {t.album && <div className="t-sub only-sm">{t.album}</div>}
                 {open === t.id && (
                   <Picker
                     track={t}
