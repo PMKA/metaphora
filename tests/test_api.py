@@ -100,6 +100,7 @@ def test_setup_login_totp_recovery_codes_csrf_and_logout(tmp_path: Path) -> None
         )
         assert secret.status_code == 200
         assert secret.json()["totp_secret"] == setup["totp_secret"]
+        assert client.get("/api/auth/setup/totp-secret").status_code == 403
 
         # TOTP needs the pending CSRF token, and wrong codes are rejected.
         no_csrf = client.post(
