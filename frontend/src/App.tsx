@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Status } from "./lib/api";
 import { useAsync } from "./lib/useAsync";
-import { ago } from "./lib/format";
+import { ScheduleControl } from "./components/ScheduleControl";
 import { PlaylistsView } from "./components/PlaylistsView";
 import { MissingView } from "./components/MissingView";
 import { RunsView } from "./components/RunsView";
@@ -69,6 +69,7 @@ export default function App() {
         </nav>
         <div className="spacer" />
         {s && <Connections status={s} />}
+        {s?.sync.schedule && <ScheduleControl schedule={s.sync.schedule} onSaved={status.reload} />}
         {s && <SyncButton status={s} onStarted={status.reload} />}
       </header>
       {notice && (
@@ -79,7 +80,7 @@ export default function App() {
       {tab === "playlists" && <PlaylistsView syncing={!!s?.sync.running} ready={ready} onSync={status.reload} />}
       {tab === "missing" && <MissingView lidarr={!!s?.lidarr_enabled} />}
       {tab === "imports" && <ImportsView />}
-      {tab === "runs" && <RunsView running={!!s?.sync.running} />}
+      {tab === "runs" && <RunsView running={!!s?.sync.running} schedule={s?.sync.schedule ?? null} />}
       {tab === "setup" && s && <SetupView status={s} onChange={status.reload} />}
     </div>
   );
@@ -97,7 +98,6 @@ function Connections({ status }: { status: Status }) {
     <div className="conn">
       {item(title(status.source.name), status.source)}
       {item(title(status.target.name), status.target)}
-      <span>{status.sync.next_run_at ? `next sync ${ago(status.sync.next_run_at)}` : "scheduled syncs off"}</span>
     </div>
   );
 }
@@ -109,6 +109,7 @@ function SyncButton({ status, onStarted }: { status: Status; onStarted: () => vo
   return (
     <button
       className="btn primary"
+      title={running && status.sync.progress ? status.sync.progress.current : "Sync every included playlist now"}
       disabled={!ready || running || busy}
       onClick={async () => {
         setBusy(true);
@@ -120,7 +121,11 @@ function SyncButton({ status, onStarted }: { status: Status; onStarted: () => vo
         }
       }}
     >
-      {running ? "Syncing…" : "Sync all"}
+      {running
+        ? status.sync.progress
+          ? `Syncing ${status.sync.progress.done + 1} of ${status.sync.progress.total}`
+          : "Syncing…"
+        : "Sync all now"}
     </button>
   );
 }

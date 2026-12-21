@@ -10,10 +10,25 @@ export type Status = {
   version: string;
   source: PluginInfo;
   target: PluginInfo;
-  sync: { running: boolean; current_run: number | null; next_run_at: string | null; interval_minutes: number };
+  sync: {
+    running: boolean;
+    current_run: number | null;
+    progress: { done: number; total: number; current: string } | null;
+    schedule: Schedule | null;
+  };
   import_enabled: boolean;
   lidarr_enabled: boolean;
   redirect_uri: string;
+};
+
+export type ScheduleMode = "off" | "interval" | "daily";
+
+export type Schedule = {
+  mode: ScheduleMode;
+  interval_minutes: number;
+  times: string[];
+  timezone: string;
+  next_run_at: string | null;
 };
 
 export type Playlist = {
@@ -122,6 +137,8 @@ export const api = {
   missing: () => call<Track[]>("GET", "/missing"),
   sync: (playlists?: string[]) => call<{ started: boolean }>("POST", "/sync", { playlists: playlists ?? null }),
   runs: () => call<Run[]>("GET", "/runs"),
+  setSchedule: (s: { mode: ScheduleMode; interval_minutes: number; times: string[] }) =>
+    call<Schedule>("PUT", "/schedule", s),
   run: (id: number) => call<Run>("GET", `/runs/${id}`),
   imports: () => call<ImportRow[]>("GET", "/imports"),
   override: (trackId: string, body: { target_id?: string; ignored?: boolean }) =>

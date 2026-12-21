@@ -42,7 +42,9 @@ class SubsonicClient:
             "f": "json",
         }
 
-    async def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def call(
+        self, method: str, params: dict[str, Any] | None = None, *, attempts: int = 5
+    ) -> dict[str, Any]:
         """POST the call as a form (OpenSubsonic formPost), so long song lists fit."""
         form: dict[str, str | list[str]] = dict(self._auth())
         for key, value in (params or {}).items():
@@ -52,7 +54,9 @@ class SubsonicClient:
                 form[key] = [_fmt(v) for v in value]
             else:
                 form[key] = _fmt(value)
-        resp = await request(self._http, "POST", f"{self.base_url}/rest/{method}", data=form)
+        resp = await request(
+            self._http, "POST", f"{self.base_url}/rest/{method}", data=form, attempts=attempts
+        )
         if resp.status_code >= 400:
             raise HttpError(f"Navidrome {method}: HTTP {resp.status_code}", resp.status_code)
         body: dict[str, Any] = resp.json().get("subsonic-response", {})

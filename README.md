@@ -50,7 +50,12 @@ You need Docker, a recent Navidrome server (tested with 0.65) and a Spotify acco
    docker compose up -d --build
    ```
 
-4. Open the UI, go to **Setup**, connect Spotify, then press **Sync all**.
+4. Open the UI, go to **Setup**, connect Spotify, then press **Sync all now**.
+
+**When it syncs.** Press **Sync all now** in the top bar at any time, or **Sync this
+playlist** on a single playlist. Scheduled syncs are set from the "Next sync" link beside
+it: off, every few hours, or at set times of day. The schedule is saved in Metaphora's
+database; the environment variables below only set the starting value.
 
 Playlists are created as the Navidrome user you configure, so that user owns them and can
 edit them. Navidrome needs `EnableArtworkUpload` on (the default) for covers, or the user
@@ -70,7 +75,9 @@ All settings are environment variables with the `METAPHORA_` prefix (or lines in
 | `NAVIDROME_USER` / `NAVIDROME_PASSWORD` | | Playlists are owned by this user |
 | `NAVIDROME_PUBLIC_PLAYLISTS` | `false` | Make synced playlists public |
 | `NAVIDROME_PLAYLIST_PREFIX` | | Prefix for playlist names |
-| `SYNC_INTERVAL_MINUTES` | `360` | `0` turns scheduled syncs off |
+| `SYNC_INTERVAL_MINUTES` | `360` | Starting schedule: minutes between syncs, `0` for off |
+| `SYNC_TIMES` | | Starting schedule as times of day instead, e.g. `03:00,18:30` |
+| `TIMEZONE` | `$TZ`, else `UTC` | Time zone for daily sync times |
 | `SYNC_ON_START` | `false` | Sync when the container starts |
 | `FUZZY_MIN_SCORE` | `90` | Raise to be stricter |
 | `INBOX_DIR` / `LIBRARY_DIR` | | Both set turns the import folder on |

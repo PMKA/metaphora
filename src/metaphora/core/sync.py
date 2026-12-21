@@ -99,6 +99,7 @@ class SyncEngine:
         self.matcher_config = matcher_config or MatcherConfig()
         self._lock = asyncio.Lock()
         self.current_run: int | None = None
+        self.progress: dict[str, Any] = {}
 
     @property
     def running(self) -> bool:
@@ -126,6 +127,7 @@ class SyncEngine:
                 rlog.add("ERROR", f"Sync stopped: {error}")
             finally:
                 self.current_run = None
+                self.progress = {}
                 async with self.db.session() as s:
                     run_row = await s.get(Run, run_id)
                     assert run_row is not None
@@ -187,7 +189,8 @@ class SyncEngine:
         matcher = Matcher(index, self.matcher_config)
         cache: dict[str, MatchResult] = {}
 
-        for summary in todo:
+        for n, summary in enumerate(todo):
+            self.progress = {"done": n, "total": len(todo), "current": summary.name}
             try:
                 await self._sync_one(summary, matcher, index, overrides, cache, rlog, counts)
                 counts.playlists += 1

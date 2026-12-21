@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 
 import httpx
+from sqlalchemy import func, select
 
 from metaphora.acquire.inbox import InboxImporter
 from metaphora.acquire.lidarr import LidarrClient
@@ -15,8 +16,10 @@ from metaphora.config import Settings
 from metaphora.core.http import new_client
 from metaphora.core.matching import MatcherConfig
 from metaphora.core.plugins import PluginContext, Source, Target, load_source, load_target
+from metaphora.core.schedule import Scheduler
 from metaphora.core.sync import AlreadyRunning, SyncEngine
 from metaphora.db.engine import Database, DbKeyValueStore, migrate
+from metaphora.db.tables import Run
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +34,7 @@ class Services:
         self.engine: SyncEngine | None = None
         self.importer: InboxImporter | None = None
         self.lidarr: LidarrClient | None = None
-        self.next_run_at: datetime | None = None
+        self.scheduler: Scheduler | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self._import_sync_pending = False
 
@@ -55,7 +58,16 @@ class Services:
                 playlist_prefix=s.navidrome_playlist_prefix,
                 matcher_config=MatcherConfig(fuzzy_min_score=s.fuzzy_min_score),
             )
-            self._tasks.append(asyncio.create_task(self._scheduler(), name="scheduler"))
+            self.scheduler = Scheduler(
+                DbKeyValueStore(self.db, prefix="app:"),
+                s.default_schedule(),
+                self._scheduled_sync,
+                self._last_started,
+            )
+            await self.scheduler.load()
+            self._tasks.append(asyncio.create_task(self.scheduler.run_forever(), name="scheduler"))
+            if s.sync_on_start:
+                self._tasks.append(asyncio.create_task(self._startup_sync(), name="startup-sync"))
         if s.import_enabled:
             assert s.inbox_dir and s.library_dir
             self.importer = InboxImporter(
@@ -101,19 +113,16 @@ class Services:
         except AlreadyRunning:
             return None
 
-    async def _scheduler(self) -> None:
-        minutes = self.settings.sync_interval_minutes
-        if self.settings.sync_on_start:
-            await self.run_sync("startup")
-        if minutes <= 0:
-            return
-        while True:
-            self.next_run_at = datetime.now(UTC) + timedelta(minutes=minutes)
-            await asyncio.sleep(minutes * 60)
-            try:
-                await self.run_sync("schedule")
-            except Exception:
-                log.exception("Scheduled sync failed")
+    async def _last_started(self) -> datetime | None:
+        async with self.db.session() as s:
+            value: datetime | None = await s.scalar(select(func.max(Run.started_at)))
+        return value
+
+    async def _scheduled_sync(self) -> None:
+        await self.run_sync("schedule")
+
+    async def _startup_sync(self) -> None:
+        await self.run_sync("startup")
 
     async def _after_import(self, count: int) -> None:
         """New files landed: rescan the library, wait for it, then match again."""
