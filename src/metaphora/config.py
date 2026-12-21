@@ -77,6 +77,23 @@ class Settings(BaseSettings):
     import_subdir: str = ""
     import_settle_seconds: float = 20.0
     import_delete_duplicates: bool = False
+    import_layout: str = Field(
+        default="{artist}/{album}{album_year}/{trackpad}{title}{ext}",
+        description=(
+            "Destination layout template. Placeholders: {artist} {album} {year} "
+            "{album_year} {track} {trackpad} {disc} {title} {ext}. "
+            "e.g. {artist}/{album}/{title}{ext} for year-in-tags-only."
+        ),
+    )
+    import_multidisc: Literal["flat", "subfolder"] = Field(
+        default="flat",
+        description="'flat' keeps D-NN prefixes; 'subfolder' puts disc>1 tracks in CDn/.",
+    )
+    import_nd_dedup: bool = Field(
+        default=True,
+        description="Check the Navidrome library (ISRC, then title+artist+album) before filing.",
+    )
+
     # Spotify downloads (spotify-lossless binary)
     download_enabled: bool = Field(
         default=True, description="Master switch for downloading missing tracks from Spotify."

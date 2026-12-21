@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 import httpx
@@ -13,9 +14,10 @@ from sqlalchemy import func, select
 from metaphora.acquire.download import Downloader
 from metaphora.acquire.inbox import InboxImporter
 from metaphora.acquire.lidarr import LidarrClient
+from metaphora.acquire.tags import FileTags
 from metaphora.config import Settings
 from metaphora.core.http import new_client
-from metaphora.core.matching import MatcherConfig
+from metaphora.core.matching import MatcherConfig, artist_keys, clean_title
 from metaphora.core.plugins import PluginContext, Source, Target, load_source, load_target
 from metaphora.core.schedule import Scheduler
 from metaphora.core.sync import AlreadyRunning, SyncEngine
@@ -80,6 +82,9 @@ class Services:
                 settle_seconds=s.import_settle_seconds,
                 delete_duplicates=s.import_delete_duplicates,
                 after_import=self._after_import,
+                layout=s.import_layout,
+                multidisc=s.import_multidisc,
+                dedup=self._navidrome_dedup(),
             )
             self._tasks.append(asyncio.create_task(self.importer.run(), name="inbox"))
         if s.lidarr_enabled:
@@ -124,6 +129,42 @@ class Services:
             if queued:
                 log.info("Auto-download queued %d missing track(s).", queued)
         return result
+
+    def _navidrome_dedup(self) -> Callable[[FileTags], Awaitable[bool]] | None:
+        """Check the Navidrome library before filing: ISRC first, then title+artist+album."""
+        s = self.settings
+        if not (
+            s.import_nd_dedup and s.navidrome_url and s.navidrome_user and s.navidrome_password
+        ):
+            return None
+        from metaphora.targets.navidrome.client import SubsonicClient
+
+        nd = SubsonicClient(
+            self.http, s.navidrome_url, s.navidrome_user, s.navidrome_password.get_secret_value()
+        )
+
+        async def dedup(tags: FileTags) -> bool:
+            try:
+                body = await nd.call(
+                    "search3", {"query": tags.title, "songCount": 25, "songOffset": 0}
+                )
+            except Exception:
+                log.warning("Navidrome dedup check failed; filing %s anyway", tags.title)
+                return False
+            keys = artist_keys([tags.artist, tags.album_artist])
+            album = tags.album.casefold()
+            for song in body.get("searchResult3", {}).get("song", []):
+                if tags.isrc and song.get("isrc") == tags.isrc:
+                    return True
+                if (
+                    clean_title(song.get("title", "")) == clean_title(tags.title)
+                    and artist_keys(song.get("artist", "")) & keys
+                    and song.get("album", "").casefold() == album
+                ):
+                    return True
+            return False
+
+        return dedup
 
     async def _last_started(self) -> datetime | None:
         async with self.db.session() as s:

@@ -99,3 +99,25 @@ def write_isrc(path: Path, isrc: str) -> bool:
     except Exception as exc:
         log.info("Could not write ISRC to %s: %s", path.name, exc)
         return False
+
+
+def write_full_tags(path: Path, meta: dict[str, str]) -> bool:
+    """Write source metadata onto a file, keeping any tags the file already has.
+
+    Keys are easy-tag names: title, artist, albumartist, album, tracknumber,
+    discnumber, date, isrc. Returns False if the format can't take tags.
+    """
+    try:
+        f = mutagen.File(path, easy=True)
+        if f is None:
+            return False
+        if f.tags is None:
+            f.add_tags()
+        for key, value in meta.items():
+            if value:
+                f[key] = [value]
+        f.save()
+        return True
+    except Exception as exc:
+        log.info("Could not write tags to %s: %s", path.name, exc)
+        return False
