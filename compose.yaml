@@ -1,0 +1,20 @@
+services:
+  metaphora:
+    build: .
+    image: metaphora:latest
+    container_name: metaphora
+    restart: unless-stopped
+    # The uid:gid that owns the music share, so imported files get the right owner.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "8484:8484"
+    env_file: .env
+    environment:
+      METAPHORA_INBOX_DIR: /inbox
+      METAPHORA_LIBRARY_DIR: /music
+    volumes:
+      - ./data:/data
+      # The same share Navidrome reads. Metaphora only writes here when it files an import.
+      - ${MUSIC_DIR:-/mnt/music}:/music
+      # Drop purchased or ripped files here.
+      - ${INBOX_DIR:-/mnt/music-inbox}:/inbox
