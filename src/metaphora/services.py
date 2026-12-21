@@ -24,7 +24,7 @@ from metaphora.core.schedule import Scheduler
 from metaphora.core.settings_store import SettingsStore, env_defaults
 from metaphora.core.sync import AlreadyRunning, SyncEngine
 from metaphora.db.engine import Database, DbKeyValueStore, migrate
-from metaphora.db.tables import Run
+from metaphora.db.tables import Run, utcnow
 from metaphora.security import SecretBox, resolve_secret_key
 
 log = logging.getLogger(__name__)
@@ -53,6 +53,7 @@ class Services:
         s = self.settings
         await asyncio.to_thread(migrate, s.db_path)
         self.db = Database(s.db_path)
+        await self._fail_interrupted_runs()
         self.http = new_client()
         self._env_defaults = env_defaults(s)
         key_text, self.secret_key_source = resolve_secret_key(
@@ -102,6 +103,17 @@ class Services:
         if s.download_enabled and s.inbox_dir is not None:
             self.downloader = Downloader(self.db, s)
             await self.downloader.start()
+
+    async def _fail_interrupted_runs(self) -> None:
+        """A run left 'running' by a previous process was interrupted; record that honestly."""
+        async with self.db.session() as s:
+            rows = list((await s.scalars(select(Run).where(Run.status == "running"))).all())
+            for row in rows:
+                row.status = "failed"
+                row.error = "interrupted by restart"
+                row.finished_at = utcnow()
+        if rows:
+            log.warning("Marked %d interrupted sync run(s) as failed.", len(rows))
 
     def _load_plugins(self) -> None:
         s = self.settings

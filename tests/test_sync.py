@@ -154,6 +154,29 @@ async def test_stores_and_fills_track_enrichment_fields(db: Database) -> None:
             assert row.album_total == 13
 
 
+async def test_single_playlist_sync_rematches_library_without_listing_all(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One"), st("s2", "Two")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    await engine.run()
+    assert target.playlists["nd1"].track_ids == ("a",)
+
+    target.tracks.append(lt("b", "Two"))
+
+    async def boom() -> list[object]:
+        raise AssertionError("targeted sync should not list every playlist")
+
+    source.list_playlists = boom  # type: ignore[method-assign]
+    await engine.run(only={"p1"})
+    assert target.playlists["nd1"].track_ids == ("a", "b")
+    async with db.session() as s:
+        row = await s.get(Track, "s2")
+        assert row is not None and row.target_id == "b"
+        p = await s.get(Playlist, "p1")
+        assert p is not None and p.matched == 2
+
+
 async def test_fresh_database_adopts_existing_playlist(db: Database, tmp_path) -> None:  # type: ignore[no-untyped-def]
     from metaphora.db.engine import Database as Db
     from metaphora.db.engine import migrate

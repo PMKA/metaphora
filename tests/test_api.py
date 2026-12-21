@@ -350,6 +350,29 @@ def test_import_layout_settings_and_preview(tmp_path: Path) -> None:
         assert empty.status_code == 400
 
 
+def test_startup_marks_interrupted_runs_failed(tmp_path: Path) -> None:
+    import sqlite3
+
+    from metaphora.db.engine import migrate
+
+    db_path = tmp_path / "metaphora.db"
+    migrate(db_path)
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO runs (trigger, status, started_at, playlists, tracks, matched, created, "
+        "updated, covers, errors, log) VALUES "
+        "('manual', 'running', '2026-01-01 00:00:00', 0, 0, 0, 0, 0, 0, 0, '[]')"
+    )
+    con.commit()
+    con.close()
+    with make_app(tmp_path) as client:
+        assert client.get("/api/health").status_code == 200
+    con = sqlite3.connect(db_path)
+    row = con.execute("SELECT status, error FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+    con.close()
+    assert row == ("failed", "interrupted by restart")
+
+
 def test_blank_env_values_are_treated_as_unset(tmp_path: Path) -> None:
     settings = Settings(  # type: ignore[call-arg]
         data_dir=tmp_path,

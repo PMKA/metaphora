@@ -166,9 +166,35 @@ class SyncEngine:
                     row.present = False
         return summaries
 
+    async def _stored_summaries(self, only: set[str]) -> list[SourcePlaylistSummary]:
+        """Summaries for a targeted sync, straight from the DB (no full Spotify list call)."""
+        async with self.db.session() as s:
+            rows = (await s.scalars(select(Playlist).where(Playlist.source_id.in_(only)))).all()
+        found = {
+            row.source_id: SourcePlaylistSummary(
+                source_id=row.source_id,
+                name=row.name,
+                description=row.description,
+                owner=row.owner,
+                owned_by_user=row.owned_by_user,
+                track_count=row.total,
+                snapshot=row.snapshot,
+                image_url=row.image_url,
+                url=row.url,
+            )
+            for row in rows
+        }
+        if not only <= found.keys():
+            return await self.refresh_playlists()
+        return [found[sid] for sid in only if sid in found]
+
     async def _run(self, rlog: RunLog, counts: Counters, only: set[str] | None) -> None:
-        summaries = await self.refresh_playlists()
-        rlog.add("INFO", f"Found {len(summaries)} playlists on {self.source.name}.")
+        if only is not None:
+            summaries = await self._stored_summaries(only)
+            rlog.add("INFO", f"Syncing {len(summaries)} selected playlist(s).")
+        else:
+            summaries = await self.refresh_playlists()
+            rlog.add("INFO", f"Found {len(summaries)} playlists on {self.source.name}.")
         async with self.db.session() as s:
             enabled = {
                 p.source_id
