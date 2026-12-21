@@ -91,77 +91,91 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
             {filtered.length === rows.length
               ? `${rows.length} tracks across ${albums} albums`
               : `${filtered.length} of ${rows.length} tracks across ${albums} albums`}
-            , from the playlists you sync. Buy or rip them, drop the files in
-            the import folder, and they join their playlists on the next sync.{dlEnabled && (
+            , from the playlists you sync.{" "}
+            <span className="hide-sm">
+              Buy or rip them, drop the files in the import folder, and they join their playlists on the next
+              sync.
+            </span>
+            {dlEnabled && (
               <>
                 {" "}
-                Or download them from Spotify — <b>FLAC only</b> (tracks Spotify doesn't serve in
-                FLAC are marked "no FLAC on Spotify").{" "}
-                <button type="button" className="linkish" disabled={busy || filtered.length === 0} onClick={downloadAll}>
-                  {busy ? "queuing…" : hasFilter ? `download ${filtered.length} filtered` : "download all missing"}{" "}
-                </button>{" "}
-                <label className="faint" style={{ marginLeft: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={settings.data?.auto ?? false}
-                    onChange={async (e) => {
-                      await api.setDownloadSettings({ auto: e.target.checked });
-                      settings.reload();
-                    }}
-                  />{" "}
-                  auto-download after each sync
-                </label>
-                {settings.data?.auto && (
-                  <label className="faint" style={{ marginLeft: 8 }}>
-                    {" "}
-                    max{" "}
-                    <input
-                      type="number"
-                      className="field num-in"
-                      min={0}
-                      max={5000}
-                      value={settings.data.max_auto}
-                      onChange={async (e) => {
-                        const value = Math.max(0, Number(e.target.value) || 0);
-                        await api.setDownloadSettings({ max_auto: value });
-                        settings.reload();
-                      }}
-                    />{" "}
-                    per sync
-                  </label>
-                )}
-                <label className="faint" style={{ marginLeft: 8 }}>
-                  {" "}
-                  <input
-                    type="number"
-                    className="field num-in"
-                    min={1}
-                    max={3}
-                    title="Concurrent downloads (the VM allows up to 3)"
-                    value={settings.data?.workers ?? 1}
-                    onChange={async (e) => {
-                      const value = Math.min(3, Math.max(1, Number(e.target.value) || 1));
-                      await api.setDownloadSettings({ workers: value });
-                      settings.reload();
-                    }}
-                  />{" "}
-                  at a time
-                </label>
+                Or download them from Spotify — <b>FLAC only</b>
+                <span className="hide-sm"> (tracks Spotify doesn't serve in FLAC are marked "no FLAC on Spotify")</span>.
               </>
             )}
             {dlEnabled && settings.data && !settings.data.healthy && (
               <span className="status-failed"> · downloader unhealthy: check the spotify-lossless binary</span>
             )}
-            {" · "}Sort by{" "}
-            {(["artist", "title", "playlists"] as const).map((k, i) => (
-              <span key={k}>
-                {i > 0 && " · "}
-                <button className="linkish" style={sort === k ? { color: "var(--text)" } : undefined} onClick={() => setSort(k)}>
-                  {k === "playlists" ? "most playlists" : k}
-                </button>
-              </span>
-            ))}
           </p>
+          {dlEnabled && (
+            <div className="dl-bar">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy || filtered.length === 0}
+                onClick={downloadAll}
+              >
+                {busy ? "Queuing…" : hasFilter ? `Download ${filtered.length} filtered` : "Download all missing"}
+              </button>
+              <label className="faint dl-opt">
+                <input
+                  type="number"
+                  className="field num-in"
+                  min={1}
+                  max={3}
+                  title="Concurrent downloads (the VM allows up to 3)"
+                  value={settings.data?.workers ?? 1}
+                  onChange={async (e) => {
+                    const value = Math.min(3, Math.max(1, Number(e.target.value) || 1));
+                    await api.setDownloadSettings({ workers: value });
+                    settings.reload();
+                  }}
+                />{" "}
+                at a time
+              </label>
+              <label className="faint dl-opt">
+                <input
+                  type="checkbox"
+                  checked={settings.data?.auto ?? false}
+                  onChange={async (e) => {
+                    await api.setDownloadSettings({ auto: e.target.checked });
+                    settings.reload();
+                  }}
+                />{" "}
+                auto-download after each sync
+              </label>
+              {settings.data?.auto && (
+                <label className="faint dl-opt">
+                  max{" "}
+                  <input
+                    type="number"
+                    className="field num-in"
+                    min={0}
+                    max={5000}
+                    value={settings.data.max_auto}
+                    onChange={async (e) => {
+                      const value = Math.max(0, Number(e.target.value) || 0);
+                      await api.setDownloadSettings({ max_auto: value });
+                      settings.reload();
+                    }}
+                  />{" "}
+                  per sync
+                </label>
+              )}
+            </div>
+          )}
+          <div className="sort-row faint">
+            Sort by{" "}
+            {(["artist", "title", "playlists"] as const).map((k) => (
+              <button
+                key={k}
+                className={`chip${sort === k ? " on" : ""}`}
+                onClick={() => setSort(k)}
+              >
+                {k === "playlists" ? "most playlists" : k}
+              </button>
+            ))}
+          </div>
           <div className="filters">
             <select
               className="field"
@@ -178,7 +192,6 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
             </select>
             <input
               className="field"
-              style={{ flex: 1, minWidth: 220 }}
               placeholder="Filter artist, title or album"
               value={query}
               onChange={(e) => setQuery(e.target.value)}

@@ -58,8 +58,8 @@ function RunRow({ r, open, onToggle }: { r: Run; open: Run | null; onToggle: () 
         <td className="first nowrap">{when(r.started_at)}</td>
         <td className={`status-${r.status}`}>{RESULT[r.status]}</td>
         <td className="dim hide-sm">{r.trigger}</td>
-        <td className="num">{r.playlists}</td>
-        <td className="num">
+        <td className="num" data-label="Playlists">{r.playlists}</td>
+        <td className="num" data-label="Found">
           {r.matched} / {r.tracks}
         </td>
         <td className="num hide-sm">{r.created}</td>

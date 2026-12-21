@@ -150,7 +150,7 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
           <ScheduleControl schedule={s.sync.schedule} onSaved={status.reload} />
         )}
         {s && <SyncButton status={s} onStarted={status.reload} />}
-        <button className="btn quiet" onClick={() => setTab("account")} title="Account">
+        <button className="btn quiet account-btn" onClick={() => setTab("account")} title="Account">
           {username}
         </button>
       </header>
