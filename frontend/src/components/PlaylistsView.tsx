@@ -149,6 +149,7 @@ function PlaylistDetail({
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [dl, setDl] = useState<DownloadSettings | null>(null);
   const [queueing, setQueueing] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
     void api.downloadSettings().then(setDl).catch(() => undefined);
@@ -262,9 +263,26 @@ function PlaylistDetail({
                 disabled={queueing || counts.active > 0 || !p.enabled || !p.present}
                 onClick={async () => {
                   setQueueing(true);
+                  setNote(null);
                   try {
-                    await api.downloadQueue({ playlist_ids: [p.id] });
+                    const { queued } = await api.downloadQueue({ playlist_ids: [p.id] });
                     await refreshJobs();
+                    if (queued > 0) {
+                      setNote(`Queued ${queued} track${queued === 1 ? "" : "s"}. This playlist re-syncs when they're filed.`);
+                    } else {
+                      // Nothing new to fetch (already downloaded, no FLAC, or failed earlier):
+                      // still re-match the playlist so tracks that were filed show up.
+                      const bits = [
+                        counts.done > 0 && `${counts.done} already downloaded`,
+                        counts.noFlac > 0 && `${counts.noFlac} have no FLAC on Spotify`,
+                        counts.failed > 0 && `${counts.failed} failed earlier (use retry on the Downloads tab)`,
+                      ].filter(Boolean);
+                      setNote(`Nothing new to download${bits.length ? ` — ${bits.join(", ")}` : ""}. Re-syncing this playlist…`);
+                      await api.sync([p.id]);
+                      onSync();
+                    }
+                  } catch (e) {
+                    setNote(e instanceof Error ? e.message : "Something went wrong");
                   } finally {
                     setQueueing(false);
                   }
@@ -291,6 +309,11 @@ function PlaylistDetail({
               Include in sync
             </label>
           </div>
+          {note && (
+            <p className="page-sub" style={{ marginTop: 8 }}>
+              {note}
+            </p>
+          )}
           {missingTracks.length > 0 &&
             (counts.active > 0 || counts.done > 0 || counts.noFlac > 0 || counts.failed > 0) && (
               <p className="page-sub" style={{ marginTop: 8 }}>
