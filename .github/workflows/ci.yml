@@ -1,52 +1,77 @@
 name: CI
 
+# Checks every pull request and every push to main: lint, types and tests for the Python app,
+# a production build of the web UI, and a Docker image build.
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Runner: the repository variable CI_RUNS_ON, as JSON, or the self-hosted runner the other PMKA
+# repos use. Set CI_RUNS_ON to ["ubuntu-latest"] to use GitHub-hosted runners instead. Every step
+# runs in an official image, so the runner only needs Docker and the steps are the same on either.
+env:
+  PYTHON_IMAGE: python:3.13-slim
+  NODE_IMAGE: node:22-alpine
+  UV_VERSION: "0.11.*"
+
 jobs:
   python:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pmka"]') }}
+    # A pull request from a fork never runs on the self-hosted runner.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: "3.13"
-      - run: uv sync --frozen
-      - run: uv run ruff check src tests
-      - run: uv run ruff format --check src tests
-      - run: uv run mypy
-      - run: uv run pytest -q
+      - name: Lint, type-check and test
+        run: |
+          docker run --rm \
+            -e HOME=/tmp -e UV_CACHE_DIR=/cache/uv -e PIP_CACHE_DIR=/cache/pip \
+            -e UV_PROJECT_ENVIRONMENT=/tmp/venv -e RUFF_CACHE_DIR=/tmp/ruff -e MYPY_CACHE_DIR=/tmp/mypy \
+            -e PYTHONDONTWRITEBYTECODE=1 -e UV_VERSION \
+            -v metaphora-pycache:/cache -v "$PWD":/w -w /w "$PYTHON_IMAGE" \
+            sh -c '
+              set -e
+              pip install -q "uv==$UV_VERSION"
+              uv sync --frozen
+              rc=0
+              uv run ruff check src tests || rc=1
+              uv run ruff format --check src tests || rc=1
+              uv run mypy || rc=1
+              uv run pytest -q -p no:cacheprovider || rc=1
+              chown -R "$(stat -c %u:%g /w)" /w
+              exit $rc
+            '
 
   ui:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pmka"]') }}
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
-      - run: npm run build
+      - name: Type-check and build the UI
+        run: |
+          docker run --rm \
+            -e HOME=/tmp -e npm_config_cache=/cache/npm \
+            -v metaphora-npmcache:/cache -v "$PWD":/w -w /w/frontend "$NODE_IMAGE" \
+            sh -c 'npm ci --no-audit --no-fund && npx tsc -b && npx vite build --outDir /tmp/web; rc=$?; chown -R "$(stat -c %u:%g /w)" /w; exit $rc'
 
   docker:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","pmka"]') }}
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [python, ui]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: false
-          tags: metaphora:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Build the image
+        run: docker build --pull -t "metaphora:ci-${GITHUB_SHA::12}" .
+      - name: Remove the image
+        if: always()
+        run: docker image rm "metaphora:ci-${GITHUB_SHA::12}" || true
