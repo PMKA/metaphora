@@ -26,7 +26,7 @@ It's a single small container with a web UI, a SQLite database and no other serv
    `Album Artist/Album (Year)/NN Title.ext` by atomic rename, Navidrome is asked to rescan,
    and the playlists are matched again.
 
-Metaphora does not download audio from Spotify or any streaming service.
+Metaphora can also download missing tracks from Spotify itself (bundled spotify-lossless binary, FLAC or lower tiers via the quality selector on the Missing tab) and drop them into the import inbox, where they are tagged, filed and slotted into their playlists automatically.
 
 ## Quick start
 

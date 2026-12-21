@@ -103,6 +103,26 @@ export type ImportRow = {
 
 export type LibraryHit = { id: string; label: string; duration: number | null };
 
+export type DownloadJob = {
+  id: string;
+  title: string;
+  artists: string[];
+  quality: string;
+  status: "queued" | "running" | "done" | "failed";
+  error: string;
+  file_name: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type DownloadSettings = {
+  quality: string;
+  auto: boolean;
+  enabled: boolean;
+  healthy: boolean;
+  qualities: string[];
+};
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -149,4 +169,10 @@ export const api = {
   spotifyPasteBack: (url: string) => call<void>("POST", "/auth/spotify/complete", { url }),
   spotifyDisconnect: () => call<void>("POST", "/auth/spotify/disconnect"),
   lidarrWant: (artist: string, album: string) => call<{ message: string }>("POST", "/lidarr/want", { artist, album }),
+  downloads: () => call<DownloadJob[]>("GET", "/downloads"),
+  downloadQueue: (body: { track_ids?: string[]; playlist_ids?: string[]; quality?: string }) =>
+    call<{ queued: number }>("POST", "/downloads", body),
+  downloadSettings: () => call<DownloadSettings>("GET", "/downloads/settings"),
+  setDownloadSettings: (s: { quality?: string; auto?: boolean }) =>
+    call<DownloadSettings>("PUT", "/downloads/settings", s),
 };

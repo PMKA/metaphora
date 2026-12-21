@@ -10,6 +10,7 @@ from datetime import datetime
 import httpx
 from sqlalchemy import func, select
 
+from metaphora.acquire.download import Downloader
 from metaphora.acquire.inbox import InboxImporter
 from metaphora.acquire.lidarr import LidarrClient
 from metaphora.config import Settings
@@ -33,6 +34,7 @@ class Services:
         self.target: Target | None = None
         self.engine: SyncEngine | None = None
         self.importer: InboxImporter | None = None
+        self.downloader: Downloader | None = None
         self.lidarr: LidarrClient | None = None
         self.scheduler: Scheduler | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -90,10 +92,15 @@ class Services:
                 s.lidarr_quality_profile_id,
                 s.lidarr_metadata_profile_id,
             )
+        if s.download_enabled and s.inbox_dir is not None:
+            self.downloader = Downloader(self.db, s)
+            await self.downloader.start()
 
     async def stop(self) -> None:
         if self.importer:
             self.importer.stop()
+        if self.downloader:
+            await self.downloader.stop()
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
@@ -109,9 +116,14 @@ class Services:
             log.info("Skipping %s sync: %s is not connected.", trigger, self.source.name)
             return None
         try:
-            return await self.engine.run(trigger, only)
+            result = await self.engine.run(trigger, only)
         except AlreadyRunning:
             return None
+        if self.downloader is not None and await self.downloader.auto_enabled():
+            queued = await self.downloader.enqueue_missing()
+            if queued:
+                log.info("Auto-download queued %d missing track(s).", queued)
+        return result
 
     async def _last_started(self) -> datetime | None:
         async with self.db.session() as s:

@@ -109,6 +109,37 @@ class SyncRequest(BaseModel):
     playlists: list[str] | None = None
 
 
+class DownloadRequest(BaseModel):
+    track_ids: list[str] | None = None
+    playlist_ids: list[str] | None = None
+    quality: Literal["best", "flac", "ogg320", "ogg160", "aac"] | None = None
+
+
+class DownloadOut(BaseModel):
+    id: str
+    title: str
+    artists: list[str]
+    quality: str
+    status: str
+    error: str
+    file_name: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DownloadSettingsOut(BaseModel):
+    quality: str
+    auto: bool
+    enabled: bool
+    healthy: bool
+    qualities: list[str]
+
+
+class DownloadSettingsIn(BaseModel):
+    quality: Literal["best", "flac", "ogg320", "ogg160", "aac"] | None = None
+    auto: bool | None = None
+
+
 class RunOut(BaseModel):
     id: int
     trigger: str

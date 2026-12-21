@@ -10,6 +10,7 @@ from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import func, select
 
 from metaphora import __version__
+from metaphora.acquire.download import Downloader
 from metaphora.acquire.lidarr import LidarrError
 from metaphora.acquire.links import store_links
 from metaphora.api import schemas as S
@@ -434,3 +435,97 @@ async def lidarr_want(body: S.LidarrWant, svc: Svc) -> dict[str, str]:
         return {"message": await svc.lidarr.want_album(body.artist, body.album)}
     except (LidarrError, HttpError) as exc:
         raise HTTPException(502, str(exc)) from exc
+
+
+# -- Spotify downloads ---------------------------------------------------------
+
+
+def _downloader(svc: Services) -> Downloader:
+    if svc.downloader is None:
+        raise HTTPException(
+            400, "Downloads are not enabled: set METAPHORA_INBOX_DIR and METAPHORA_LIBRARY_DIR."
+        )
+    return svc.downloader
+
+
+@router.get("/downloads", response_model=list[S.DownloadOut])
+async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
+    dl = _downloader(svc)
+    rows = await dl.jobs(limit=min(limit, 500))
+    return [
+        S.DownloadOut(
+            id=r.source_id,
+            title=r.title,
+            artists=list(r.artists or []),
+            quality=r.quality,
+            status=r.status,
+            error=r.error,
+            file_name=r.file_name,
+            created_at=r.created_at,
+            updated_at=r.updated_at,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/downloads", status_code=202)
+async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
+    dl = _downloader(svc)
+    ids: list[str] = list(body.track_ids or [])
+    if body.playlist_ids:
+        async with svc.db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(PlaylistTrack.track_id)
+                        .join(Track, Track.source_id == PlaylistTrack.track_id)
+                        .where(
+                            PlaylistTrack.playlist_id.in_(body.playlist_ids),
+                            Track.target_id.is_(None),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        ids.extend(rows)
+    if not ids and not body.track_ids and not body.playlist_ids:
+        async with svc.db.session() as s:
+            ids = list(
+                (
+                    await s.execute(
+                        select(Track.source_id).where(
+                            Track.target_id.is_(None), Track.url.is_not(None)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+    if not ids:
+        return {"queued": 0}
+    return {"queued": await dl.enqueue(ids, quality=body.quality)}
+
+
+@router.get("/downloads/settings", response_model=S.DownloadSettingsOut)
+async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
+    from metaphora.acquire.download import QUALITIES
+
+    dl = svc.downloader
+    return S.DownloadSettingsOut(
+        quality=await dl.current_quality() if dl else svc.settings.download_quality,
+        auto=await dl.auto_enabled() if dl else svc.settings.download_auto,
+        enabled=svc.settings.download_enabled,
+        healthy=dl.healthy() if dl else False,
+        qualities=list(QUALITIES),
+    )
+
+
+@router.put("/downloads/settings", response_model=S.DownloadSettingsOut)
+async def put_download_settings(body: S.DownloadSettingsIn, svc: Svc) -> S.DownloadSettingsOut:
+    dl = _downloader(svc)
+    if body.quality is not None:
+        await dl.set_quality(body.quality)
+    if body.auto is not None:
+        await dl.set_auto(body.auto)
+    return await download_settings(svc)

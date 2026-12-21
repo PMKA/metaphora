@@ -1,0 +1,257 @@
+"""Spotify downloads via the bundled spotify-lossless binary.
+
+Tracks are downloaded at the selected quality tier (best/flac/ogg320/ogg160/aac)
+into the import inbox, so the existing inbox importer tags them, files them into
+the library, and the next sync slots them into their playlists. One download at
+a time; jobs survive restarts because they live in the ``downloads`` table.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import subprocess
+from pathlib import Path
+
+from sqlalchemy import select
+
+from metaphora.config import Settings
+from metaphora.db.engine import Database
+from metaphora.db.tables import Download, Track, utcnow
+
+log = logging.getLogger(__name__)
+
+QUALITIES = ("best", "flac", "ogg320", "ogg160", "aac")
+DEFAULT_BIN = Path(__file__).resolve().parents[3] / "bin" / "spotify-lossless"
+
+
+class Downloader:
+    def __init__(self, db: Database, settings: Settings) -> None:
+        self.db = db
+        self.settings = settings
+        self._task: asyncio.Task[None] | None = None
+        self._waking = asyncio.Event()
+        self._stop = asyncio.Event()
+
+    # -- availability ---------------------------------------------------------
+
+    @property
+    def enabled(self) -> bool:
+        return self.settings.download_enabled and self.settings.inbox_dir is not None
+
+    @property
+    def bin_path(self) -> Path:
+        return self.settings.download_bin or DEFAULT_BIN
+
+    @property
+    def credentials(self) -> Path:
+        return self.settings.download_credentials or (
+            self.settings.data_dir / "spotify-credentials.json"
+        )
+
+    def healthy(self) -> bool:
+        return self.enabled and self.bin_path.exists()
+
+    def _env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if self.settings.download_proxy:
+            env["HTTPS_PROXY"] = self.settings.download_proxy
+            env["ALL_PROXY"] = self.settings.download_proxy
+            env["https_proxy"] = self.settings.download_proxy
+            env["all_proxy"] = self.settings.download_proxy
+        return env
+
+    # -- lifecycle ------------------------------------------------------------
+
+    async def start(self) -> None:
+        if not self.enabled:
+            return
+        self._stop.clear()
+        self._task = asyncio.create_task(self._worker(), name="downloads")
+
+    async def stop(self) -> None:
+        self._stop.set()
+        self._waking.set()
+        if self._task:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._task
+
+    def wake(self) -> None:
+        self._waking.set()
+
+    # -- queue ----------------------------------------------------------------
+
+    async def enqueue(self, track_ids: list[str], quality: str | None = None) -> int:
+        """Queue tracks for download. Returns how many were newly queued."""
+        if quality not in QUALITIES:
+            quality = await self.current_quality()
+        added = 0
+        async with self.db.session() as s:
+            rows = (
+                (await s.execute(select(Track).where(Track.source_id.in_(track_ids))))
+                .scalars()
+                .all()
+            )
+            for t in rows:
+                if not t.url:
+                    continue
+                existing = await s.get(Download, t.source_id)
+                if existing is not None and existing.status in ("queued", "running", "done"):
+                    continue
+                if existing is None:
+                    s.add(
+                        Download(
+                            source_id=t.source_id,
+                            url=t.url,
+                            title=t.title,
+                            artists=list(t.artists or []),
+                            quality=quality,
+                        )
+                    )
+                else:
+                    existing.status, existing.error = "queued", ""
+                    existing.quality, existing.updated_at = quality, utcnow()
+                added += 1
+        if added:
+            self.wake()
+        return added
+
+    async def enqueue_missing(self) -> int:
+        """Queue every track that is not in the library yet (auto-download)."""
+        async with self.db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(Track.source_id).where(
+                            Track.target_id.is_(None), Track.url.is_not(None)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return await self.enqueue(list(rows))
+
+    async def current_quality(self) -> str:
+        from metaphora.db.engine import DbKeyValueStore
+
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get("quality")
+        return stored if stored in QUALITIES else self.settings.download_quality
+
+    async def set_quality(self, quality: str) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        await DbKeyValueStore(self.db, prefix="dl:").set("quality", quality)
+
+    async def auto_enabled(self) -> bool:
+        from metaphora.db.engine import DbKeyValueStore
+
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get("auto")
+        if stored is None:
+            return self.settings.download_auto
+        return stored == "1"
+
+    async def set_auto(self, on: bool) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        await DbKeyValueStore(self.db, prefix="dl:").set("auto", "1" if on else "0")
+
+    async def jobs(self, limit: int = 200) -> list[Download]:
+        async with self.db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(Download).order_by(Download.updated_at.desc()).limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return list(rows)
+
+    # -- worker ---------------------------------------------------------------
+
+    async def _worker(self) -> None:
+        while not self._stop.is_set():
+            self._waking.clear()
+            job = await self._next_job()
+            if job is None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._waking.wait(), timeout=30)
+                continue
+            await self._run_job(job)
+
+    async def _next_job(self) -> Download | None:
+        async with self.db.session() as s:
+            row = await s.scalar(
+                select(Download)
+                .where(Download.status == "queued")
+                .order_by(Download.created_at)
+                .limit(1)
+            )
+            if row is None:
+                return None
+            row.status, row.updated_at = "running", utcnow()
+            return row
+
+    async def _run_job(self, job: Download) -> None:
+        cmd = [
+            str(self.bin_path),
+            "--audio-quality",
+            job.quality,
+            "--credentials",
+            str(self.credentials),
+            "--output-template",
+            "{artist} - {title}.{ext}",
+            "-o",
+            str(self.settings.inbox_dir),
+            job.url,
+        ]
+        log.info("Downloading %s (%s)", job.title, job.quality)
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=self.settings.download_timeout,
+                env=self._env(),
+            )
+        except TimeoutError:
+            await self._finish(
+                job, "failed", error=f"timed out after {self.settings.download_timeout}s"
+            )
+            return
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip().splitlines()
+            detail = str(err[-1])[:500] if err else f"exit {result.returncode}"
+            await self._finish(job, "failed", error=detail)
+            return
+        newest = self._newest_in_inbox()
+        if newest is None:
+            await self._finish(job, "failed", error="binary finished but produced no file")
+            return
+        await self._finish(job, "done", file_name=newest.name)
+
+    def _newest_in_inbox(self) -> Path | None:
+        assert self.settings.inbox_dir is not None
+        files = [
+            p
+            for p in self.settings.inbox_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".")
+        ]
+        return max(files, key=lambda p: p.stat().st_mtime, default=None)
+
+    async def _finish(
+        self, job: Download, status: str, error: str = "", file_name: str | None = None
+    ) -> None:
+        async with self.db.session() as s:
+            row = await s.get(Download, job.source_id)
+            if row is None:
+                return
+            row.status, row.error = status, error
+            row.file_name = file_name
+            row.updated_at = utcnow()
+        log.info("Download %s: %s %s", job.title, status, error or file_name or "")

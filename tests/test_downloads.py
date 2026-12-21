@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+import asyncio
+import stat
+from pathlib import Path
+
+from metaphora.acquire.download import Downloader
+from metaphora.config import Settings
+from metaphora.db.engine import Database
+from metaphora.db.tables import Download, Track
+
+FAKE_BIN = """#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$out"
+echo fake > "$out/Fake Artist - Fake Song.flac"
+"""
+
+
+def make_settings(tmp_path: Path) -> Settings:
+    bin_path = tmp_path / "fake-spotify-lossless"
+    bin_path.write_text(FAKE_BIN)
+    bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return Settings(
+        data_dir=tmp_path,
+        inbox_dir=tmp_path / "inbox",
+        library_dir=tmp_path / "library",
+        download_bin=bin_path,
+    )
+
+
+async def wait_for(db: Database, source_id: str, status: str, timeout: float = 10.0) -> Download:  # noqa: ASYNC109
+    async def poll() -> Download:
+        async with db.session() as s:
+            row = await s.get(Download, source_id)
+            assert row is not None
+            if row.status != status:
+                raise RuntimeError(f"status {row.status}")
+            return row
+
+    for _ in range(int(timeout * 10)):
+        try:
+            return await poll()
+        except RuntimeError:
+            await asyncio.sleep(0.1)
+    raise AssertionError(f"job never reached {status}")
+
+
+async def test_download_runs_and_files_into_inbox(db: Database, tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    async with db.session() as s:
+        s.add(
+            Track(
+                source_id="t1",
+                title="Fake Song",
+                artists=["Fake Artist"],
+                url="https://open.spotify.com/track/t1",
+            )
+        )
+    dl = Downloader(db, settings)
+    queued = await dl.enqueue(["t1"], quality="flac")
+    assert queued == 1
+    await dl.start()
+    job = await wait_for(db, "t1", "done")
+    assert job.file_name == "Fake Artist - Fake Song.flac"
+    assert (settings.inbox_dir / job.file_name).exists()
+    await dl.stop()
+
+
+async def test_enqueue_is_idempotent(db: Database, tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    async with db.session() as s:
+        s.add(
+            Track(
+                source_id="t1",
+                title="Fake Song",
+                artists=["Fake Artist"],
+                url="https://open.spotify.com/track/t1",
+            )
+        )
+    dl = Downloader(db, settings)
+    assert await dl.enqueue(["t1"]) == 1
+    assert await dl.enqueue(["t1"]) == 0  # already queued
+
+
+async def test_quality_selector_restricts_and_persists(db: Database, tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    dl = Downloader(db, settings)
+    assert await dl.current_quality() == "flac"  # default
+    await dl.set_quality("ogg320")
+    assert await dl.current_quality() == "ogg320"
+    async with db.session() as s:
+        s.add(Track(source_id="t1", title="Fake Song", artists=["Fake Artist"], url="u"))
+    await dl.enqueue(["t1"])
+    async with db.session() as s:
+        row = await s.get(Download, "t1")
+    assert row is not None and row.quality == "ogg320"
+
+
+async def test_proxy_env_is_passed_to_binary(db: Database, tmp_path: Path) -> None:
+    script = tmp_path / "env-bin"
+    script.write_text(
+        "#!/bin/sh\n"
+        'env | grep ^HTTPS_PROXY= > "$PROXY_OUT"\n'
+        'o=""; while [ $# -gt 0 ]; do case "$1" in -o) o=$2; shift 2;; *) shift;; esac; done\n'
+        'mkdir -p "$o"\n'
+        'echo fake > "$o/Fake Artist - Fake Song.flac"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    settings = make_settings(tmp_path)
+    settings.download_bin = script
+    settings.download_proxy = "http://10.0.0.5:8888"
+    proxy_out = tmp_path / "proxy.txt"
+    settings.data_dir = tmp_path
+    import os as _os
+
+    _os.environ["PROXY_OUT"] = str(proxy_out)
+    async with db.session() as s:
+        s.add(Track(source_id="t1", title="Fake Song", artists=["Fake Artist"], url="u"))
+    dl = Downloader(db, settings)
+    await dl.enqueue(["t1"])
+    await dl.start()
+    await wait_for(db, "t1", "done")
+    assert proxy_out.read_text().strip() == "HTTPS_PROXY=http://10.0.0.5:8888"
+    await dl.stop()
+
+
+async def test_failed_binary_marks_job_failed(db: Database, tmp_path: Path) -> None:
+    bad = tmp_path / "bad-bin"
+    bad.write_text("#!/bin/sh\necho 'no credentials' >&2\nexit 3\n")
+    bad.chmod(bad.stat().st_mode | stat.S_IXUSR)
+    settings = make_settings(tmp_path)
+    settings.download_bin = bad
+    async with db.session() as s:
+        s.add(Track(source_id="t1", title="Fake Song", artists=["Fake Artist"], url="u"))
+    dl = Downloader(db, settings)
+    await dl.enqueue(["t1"])
+    await dl.start()
+    job = await wait_for(db, "t1", "failed")
+    assert "no credentials" in job.error
+    await dl.stop()

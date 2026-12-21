@@ -130,3 +130,23 @@ class Import(Base):
     title: Mapped[str] = mapped_column(String(500), default="")
     status: Mapped[str] = mapped_column(String(16))
     message: Mapped[str] = mapped_column(Text, default="")
+
+
+class Download(Base):
+    """A track queued for download from Spotify via the spotify-lossless binary.
+
+    Files land in the import inbox, so the existing importer files them into the
+    library and the next sync slots them into their playlists.
+    """
+
+    __tablename__ = "downloads"
+    source_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    url: Mapped[str] = mapped_column(String(500))
+    title: Mapped[str] = mapped_column(String(500))
+    artists: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    quality: Mapped[str] = mapped_column(String(16), default="flac")
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    file_name: Mapped[str | None] = mapped_column(String(1000))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)

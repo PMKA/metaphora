@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -76,6 +77,28 @@ class Settings(BaseSettings):
     import_subdir: str = ""
     import_settle_seconds: float = 20.0
     import_delete_duplicates: bool = False
+    # Spotify downloads (spotify-lossless binary)
+    download_enabled: bool = Field(
+        default=True, description="Master switch for downloading missing tracks from Spotify."
+    )
+    download_quality: Literal["best", "flac", "ogg320", "ogg160", "aac"] = Field(
+        default="flac", description="Default quality tier for downloads."
+    )
+    download_auto: bool = Field(
+        default=False, description="Also queue every missing track after each sync."
+    )
+    download_bin: Path | None = Field(
+        default=None, description="spotify-lossless binary; defaults to the bundled one."
+    )
+    download_credentials: Path | None = Field(
+        default=None,
+        description="spotify-lossless credentials; default {data_dir}/spotify-credentials.json.",
+    )
+    download_timeout: float = Field(default=1800.0, gt=0)
+    download_proxy: str | None = Field(
+        default=None,
+        description="Proxy for downloads, e.g. http://192.168.1.50:8888 (PIA VPN LXC).",
+    )
 
     # Missing tracks
     store_links: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_STORE_LINKS))
