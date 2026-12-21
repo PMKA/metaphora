@@ -1,0 +1,139 @@
+"""Wires settings, database, plugins and background jobs together."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from datetime import UTC, datetime, timedelta
+
+import httpx
+
+from metaphora.acquire.inbox import InboxImporter
+from metaphora.acquire.lidarr import LidarrClient
+from metaphora.config import Settings
+from metaphora.core.http import new_client
+from metaphora.core.matching import MatcherConfig
+from metaphora.core.plugins import PluginContext, Source, Target, load_source, load_target
+from metaphora.core.sync import AlreadyRunning, SyncEngine
+from metaphora.db.engine import Database, DbKeyValueStore, migrate
+
+log = logging.getLogger(__name__)
+
+
+class Services:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.db: Database
+        self.http: httpx.AsyncClient
+        self.source: Source | None = None
+        self.target: Target | None = None
+        self.engine: SyncEngine | None = None
+        self.importer: InboxImporter | None = None
+        self.lidarr: LidarrClient | None = None
+        self.next_run_at: datetime | None = None
+        self._tasks: list[asyncio.Task[None]] = []
+        self._import_sync_pending = False
+
+    async def start(self) -> None:
+        s = self.settings
+        await asyncio.to_thread(migrate, s.db_path)
+        self.db = Database(s.db_path)
+        self.http = new_client()
+        ctx = PluginContext(s, self.http, DbKeyValueStore(self.db, prefix="plugin:"))
+        self.source = load_source(ctx)
+        self.target = load_target(ctx)
+        if self.source is None:
+            log.warning("Source %r is not configured.", s.source)
+        if self.target is None:
+            log.warning("Target %r is not configured.", s.target)
+        if self.source and self.target:
+            self.engine = SyncEngine(
+                self.db,
+                self.source,
+                self.target,
+                playlist_prefix=s.navidrome_playlist_prefix,
+                matcher_config=MatcherConfig(fuzzy_min_score=s.fuzzy_min_score),
+            )
+            self._tasks.append(asyncio.create_task(self._scheduler(), name="scheduler"))
+        if s.import_enabled:
+            assert s.inbox_dir and s.library_dir
+            self.importer = InboxImporter(
+                self.db,
+                s.inbox_dir,
+                s.library_dir,
+                subdir=s.import_subdir,
+                settle_seconds=s.import_settle_seconds,
+                delete_duplicates=s.import_delete_duplicates,
+                after_import=self._after_import,
+            )
+            self._tasks.append(asyncio.create_task(self.importer.run(), name="inbox"))
+        if s.lidarr_enabled:
+            assert s.lidarr_url and s.lidarr_api_key and s.lidarr_root_folder
+            self.lidarr = LidarrClient(
+                self.http,
+                s.lidarr_url,
+                s.lidarr_api_key.get_secret_value(),
+                s.lidarr_root_folder,
+                s.lidarr_quality_profile_id,
+                s.lidarr_metadata_profile_id,
+            )
+
+    async def stop(self) -> None:
+        if self.importer:
+            self.importer.stop()
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        await self.http.aclose()
+        await self.db.close()
+
+    async def run_sync(self, trigger: str, only: set[str] | None = None) -> int | None:
+        if self.engine is None:
+            return None
+        if self.source and not (await self.source.status()).ready:
+            log.info("Skipping %s sync: %s is not connected.", trigger, self.source.name)
+            return None
+        try:
+            return await self.engine.run(trigger, only)
+        except AlreadyRunning:
+            return None
+
+    async def _scheduler(self) -> None:
+        minutes = self.settings.sync_interval_minutes
+        if self.settings.sync_on_start:
+            await self.run_sync("startup")
+        if minutes <= 0:
+            return
+        while True:
+            self.next_run_at = datetime.now(UTC) + timedelta(minutes=minutes)
+            await asyncio.sleep(minutes * 60)
+            try:
+                await self.run_sync("schedule")
+            except Exception:
+                log.exception("Scheduled sync failed")
+
+    async def _after_import(self, count: int) -> None:
+        """New files landed: rescan the library, wait for it, then match again."""
+        if self.target is None or self._import_sync_pending:
+            return
+        self._import_sync_pending = True
+        try:
+            await self.target.start_scan()
+            await asyncio.sleep(2)
+            for _ in range(360):
+                if not await self.target.scanning():
+                    break
+                await asyncio.sleep(5)
+            for _ in range(120):
+                if self.engine is None or not self.engine.running:
+                    break
+                await asyncio.sleep(10)
+            log.info("%d new file(s) imported; matching again.", count)
+            await self.run_sync("import")
+        except Exception:
+            log.exception("Rescan after import failed")
+        finally:
+            self._import_sync_pending = False

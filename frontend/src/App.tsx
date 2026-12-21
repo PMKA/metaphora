@@ -1,0 +1,126 @@
+import { useEffect, useState } from "react";
+import { api, type Status } from "./lib/api";
+import { useAsync } from "./lib/useAsync";
+import { ago } from "./lib/format";
+import { PlaylistsView } from "./components/PlaylistsView";
+import { MissingView } from "./components/MissingView";
+import { RunsView } from "./components/RunsView";
+import { ImportsView } from "./components/ImportsView";
+import { SetupView } from "./components/SetupView";
+
+type Tab = "playlists" | "missing" | "imports" | "runs" | "setup";
+const TABS: Tab[] = ["playlists", "missing", "imports", "runs", "setup"];
+const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
+
+function readNotice(): { kind: "ok" | "bad"; text: string } | null {
+  const q = new URLSearchParams(window.location.search);
+  const text = q.get("error")
+    ? `Spotify sign-in failed: ${q.get("error")}`
+    : q.get("connected")
+      ? "Spotify is connected. Your playlists are listed on the left."
+      : null;
+  if (text) window.history.replaceState(null, "", "/#playlists");
+  return text ? { kind: q.get("error") ? "bad" : "ok", text } : null;
+}
+
+export default function App() {
+  const status = useAsync(api.status, [], 5000);
+  const [tab, setTabState] = useState<Tab>(() => (TABS.includes(location.hash.slice(1) as Tab) ? (location.hash.slice(1) as Tab) : "playlists"));
+  const setTab = (t: Tab) => {
+    setTabState(t);
+    history.replaceState(null, "", t === "playlists" ? location.pathname : `#${t}`);
+  };
+  const [notice, setNotice] = useState(readNotice);
+  const [missingCount, setMissingCount] = useState<number | null>(null);
+  const s = status.data;
+  const ready = !!s?.source.ready && !!s?.target.ready;
+
+  useEffect(() => {
+    if (s && !ready && tab === "playlists") setTabState("setup");
+    // only on first status load
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s === undefined]);
+
+  useEffect(() => {
+    api.missing().then((m) => setMissingCount(m.length)).catch(() => undefined);
+  }, [s?.sync.running]);
+
+  const tabs: [Tab, string, number | null][] = [
+    ["playlists", "Playlists", null],
+    ["missing", "Missing", missingCount],
+    ...(s?.import_enabled ? ([["imports", "Imports", null]] as [Tab, string, null][]) : []),
+    ["runs", "History", null],
+    ["setup", "Setup", null],
+  ];
+
+  return (
+    <div className="shell">
+      <header className="topbar">
+        <div className="wordmark">
+          metaphora<span>.</span>
+        </div>
+        <nav className="nav">
+          {tabs.map(([key, label, count]) => (
+            <button key={key} aria-current={tab === key ? "page" : undefined} onClick={() => setTab(key)}>
+              {label}
+              {count ? <span className="count">{count}</span> : null}
+            </button>
+          ))}
+        </nav>
+        <div className="spacer" />
+        {s && <Connections status={s} />}
+        {s && <SyncButton status={s} onStarted={status.reload} />}
+      </header>
+      {notice && (
+        <div className={`notice ${notice.kind}`} onClick={() => setNotice(null)}>
+          {notice.text}
+        </div>
+      )}
+      {tab === "playlists" && <PlaylistsView syncing={!!s?.sync.running} ready={ready} onSync={status.reload} />}
+      {tab === "missing" && <MissingView lidarr={!!s?.lidarr_enabled} />}
+      {tab === "imports" && <ImportsView />}
+      {tab === "runs" && <RunsView running={!!s?.sync.running} />}
+      {tab === "setup" && s && <SetupView status={s} onChange={status.reload} />}
+    </div>
+  );
+}
+
+function Connections({ status }: { status: Status }) {
+  const item = (label: string, p: Status["source"]) => (
+    <span title={p.detail}>
+      <i className={`dot ${p.ready ? "on" : p.configured ? "off" : ""}`} />
+      {label}
+      {p.account ? ` · ${p.account}` : ""}
+    </span>
+  );
+  return (
+    <div className="conn">
+      {item(title(status.source.name), status.source)}
+      {item(title(status.target.name), status.target)}
+      <span>{status.sync.next_run_at ? `next sync ${ago(status.sync.next_run_at)}` : "scheduled syncs off"}</span>
+    </div>
+  );
+}
+
+function SyncButton({ status, onStarted }: { status: Status; onStarted: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const running = status.sync.running;
+  const ready = status.source.ready && status.target.ready;
+  return (
+    <button
+      className="btn primary"
+      disabled={!ready || running || busy}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          await api.sync();
+          onStarted();
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      {running ? "Syncing…" : "Sync all"}
+    </button>
+  );
+}

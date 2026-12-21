@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel
+
+
+class PluginInfo(BaseModel):
+    name: str
+    configured: bool
+    ready: bool = False
+    detail: str = ""
+    account: str | None = None
+
+
+class SyncInfo(BaseModel):
+    running: bool
+    current_run: int | None
+    next_run_at: datetime | None
+    interval_minutes: int
+
+
+class Status(BaseModel):
+    version: str
+    source: PluginInfo
+    target: PluginInfo
+    sync: SyncInfo
+    import_enabled: bool
+    lidarr_enabled: bool
+    redirect_uri: str
+
+
+class PlaylistOut(BaseModel):
+    id: str
+    name: str
+    description: str
+    owner: str
+    owned: bool
+    url: str | None
+    image_url: str | None
+    enabled: bool
+    present: bool
+    status: str
+    error: str | None
+    total: int
+    matched: int
+    skipped: int
+    synced_at: datetime | None
+    target_id: str | None
+
+
+class PlaylistPatch(BaseModel):
+    enabled: bool
+
+
+class StoreLink(BaseModel):
+    store: str
+    url: str
+
+
+class TrackOut(BaseModel):
+    position: int | None = None
+    id: str
+    title: str
+    artists: list[str]
+    album: str
+    duration_ms: int | None
+    isrc: str | None
+    url: str | None
+    method: str
+    score: float
+    reason: str
+    matched: str | None
+    target_id: str | None
+    ignored: bool = False
+    candidates: list[dict[str, Any]] = []
+    links: list[StoreLink] = []
+    playlists: list[str] = []
+
+
+class OverrideIn(BaseModel):
+    target_id: str | None = None
+    ignored: bool = False
+
+
+class SyncRequest(BaseModel):
+    playlists: list[str] | None = None
+
+
+class RunOut(BaseModel):
+    id: int
+    trigger: str
+    status: str
+    started_at: datetime
+    finished_at: datetime | None
+    playlists: int
+    tracks: int
+    matched: int
+    created: int
+    updated: int
+    covers: int
+    errors: int
+    error: str | None
+    log: list[dict[str, Any]] | None = None
+
+
+class ImportOut(BaseModel):
+    id: int
+    created_at: datetime
+    file_name: str
+    dest_path: str | None
+    artist: str
+    album: str
+    title: str
+    status: str
+    message: str
+
+
+class PasteBack(BaseModel):
+    url: str
+
+
+class LidarrWant(BaseModel):
+    artist: str
+    album: str
+
+
+class LibraryHit(BaseModel):
+    id: str
+    label: str
+    duration: int | None
