@@ -16,7 +16,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
-COPY bin/spotify-lossless ./bin/spotify-lossless
+COPY --chmod=755 bin/spotify-lossless ./bin/spotify-lossless
 COPY --from=ui /build/src/metaphora/web ./src/metaphora/web
 RUN uv sync --frozen --no-dev --no-editable
 
@@ -29,6 +29,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     METAPHORA_DATA_DIR=/data
 COPY --from=app /app/.venv /app/.venv
 COPY --from=app /app/bin/spotify-lossless /app/bin/spotify-lossless
+RUN chmod 755 /app/bin/spotify-lossless
 RUN mkdir -p /data && chmod 777 /data
 VOLUME /data
 EXPOSE 8484
