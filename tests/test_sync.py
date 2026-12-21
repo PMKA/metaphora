@@ -104,6 +104,56 @@ async def test_disabled_playlist_skipped_and_errors_isolated(db: Database) -> No
         assert run and run.status == "ok" and run.playlists == 1
 
 
+async def test_stores_and_fills_track_enrichment_fields(db: Database) -> None:
+    source = FakeSource()
+    source.add(
+        "p1",
+        "Mix",
+        [
+            SourceTrack(
+                "s1",
+                "One",
+                ("Band",),
+                "Album",
+                200_000,
+                "ISRC1",
+                6,
+                1,
+                album_artist="Album Artist",
+                album_date="2019-03-01",
+                album_total=13,
+            ),
+            SourceTrack(
+                "s2",
+                "Two",
+                ("Band",),
+                "Album",
+                200_000,
+                "ISRC2",
+                7,
+                1,
+                album_artist="Album Artist",
+                album_date="2019-03-01",
+                album_total=13,
+            ),
+        ],
+    )
+    target = FakeTarget([lt("a", "One"), lt("b", "Two")])
+    async with db.session() as s:
+        # An existing row from before the new columns existed fills in on the next sync.
+        s.add(Track(source_id="s1", title="One", artists=["Band"], album="Album"))
+    await SyncEngine(db, source, target).run()
+    async with db.session() as s:
+        for sid in ("s1", "s2"):
+            row = await s.get(Track, sid)
+            assert row is not None
+            assert row.track_number in (6, 7)
+            assert row.disc_number == 1
+            assert row.album_date == "2019-03-01"
+            assert row.album_artist == "Album Artist"
+            assert row.album_total == 13
+
+
 async def test_fresh_database_adopts_existing_playlist(db: Database, tmp_path) -> None:  # type: ignore[no-untyped-def]
     from metaphora.db.engine import Database as Db
     from metaphora.db.engine import migrate

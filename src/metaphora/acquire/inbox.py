@@ -140,6 +140,33 @@ class ImportOutcome:
     message: str = ""
 
 
+def _enrichment_meta(track: Track) -> dict[str, str]:
+    """Easy-tag metadata for a matched Track row; empty source values are omitted."""
+    artists = track.artists if isinstance(track.artists, list) else [track.artists]
+    names = [str(a) for a in artists if a]
+    meta = {
+        "title": track.title,
+        "artist": ", ".join(names),
+        "album": track.album,
+    }
+    if track.isrc:
+        meta["isrc"] = track.isrc
+    album_artist = track.album_artist or (names[0] if names else "")
+    if album_artist:
+        meta["albumartist"] = album_artist
+    if track.track_number is not None:
+        meta["tracknumber"] = (
+            f"{track.track_number}/{track.album_total}"
+            if track.album_total
+            else str(track.track_number)
+        )
+    if track.disc_number is not None:
+        meta["discnumber"] = "1/1" if track.disc_number == 1 else str(track.disc_number)
+    if track.album_date:
+        meta["date"] = track.album_date
+    return meta
+
+
 class InboxImporter:
     def __init__(
         self,
@@ -217,16 +244,15 @@ class InboxImporter:
                 # only ever sees the finished, fully tagged file.
                 track = await self._match_track(tags)
                 if track is not None:
-                    artists = track.artists if isinstance(track.artists, list) else [track.artists]
-                    meta = {
-                        "title": track.title,
-                        "artist": ", ".join(artists),
-                        "album": track.album,
-                        "isrc": track.isrc or "",
-                    }
+                    meta = _enrichment_meta(track)
                     tagged: bool = await asyncio.to_thread(write_full_tags, path, meta)
                     if tagged:
                         log.info("Tagged %s from source metadata (ISRC %s)", path.name, track.isrc)
+                        # The new tags (tracknumber, date, albumartist) feed the layout,
+                        # so rebuild FileTags from the enriched file before filing.
+                        fresh = await asyncio.to_thread(read_tags, path)
+                        if fresh is not None:
+                            tags = fresh
                 if self.dedup is not None and await self.dedup(tags):
                     if self.delete_duplicates:
                         path.unlink()

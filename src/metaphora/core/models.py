@@ -23,6 +23,9 @@ class SourceTrack:
     track_number: int | None = None
     disc_number: int | None = None
     url: str | None = None
+    album_artist: str = ""
+    album_date: str | None = None
+    album_total: int | None = None
 
     @property
     def primary_artist(self) -> str:

@@ -7,7 +7,7 @@ import pytest
 import respx
 
 from metaphora.sources.spotify.auth import TOKEN_URL, NotConnected, SpotifyAuth, Tokens
-from metaphora.sources.spotify.source import API, SpotifySource
+from metaphora.sources.spotify.source import API, SpotifySource, parse_track
 
 
 class MemKV:
@@ -31,7 +31,14 @@ def track(tid: str, name: str, isrc: str = "USX1") -> dict:
         "name": name,
         "duration_ms": 1000,
         "artists": [{"name": "A"}, {"name": "B"}],
-        "album": {"name": "Al"},
+        "track_number": 6,
+        "disc_number": 1,
+        "album": {
+            "name": "Al",
+            "release_date": "2019-03-01",
+            "total_tracks": 13,
+            "artists": [{"name": "Album Artist"}],
+        },
         "external_ids": {"isrc": isrc},
         "external_urls": {"spotify": f"https://x/{tid}"},
     }
@@ -127,6 +134,10 @@ async def test_lists_playlists_and_items() -> None:
         assert [t.source_id for t in full.tracks] == ["t1", "t3"]
         assert full.skipped == 2
         assert full.tracks[0].artists == ("A", "B") and full.tracks[0].isrc == "USX1"
+        assert full.tracks[0].track_number == 6 and full.tracks[0].disc_number == 1
+        assert full.tracks[0].album_artist == "Album Artist"
+        assert full.tracks[0].album_date == "2019-03-01"
+        assert full.tracks[0].album_total == 13
 
         respx.get(f"{API}/playlists/p1/images").mock(
             return_value=httpx.Response(
@@ -143,3 +154,17 @@ async def test_lists_playlists_and_items() -> None:
             )
         )
         assert await src.fetch_cover(pls[0]) == (b"JPEG", "image/jpeg")
+
+
+def test_parse_track_keeps_release_date_precision() -> None:
+    item = track("t1", "One")
+    item["album"]["release_date"] = "2019"
+    parsed = parse_track(item)
+    assert parsed is not None
+    assert parsed.album_date == "2019"
+    item["album"] = {"name": "Al"}
+    parsed = parse_track(item)
+    assert parsed is not None
+    assert parsed.album_date is None
+    assert parsed.album_artist == ""
+    assert parsed.album_total is None

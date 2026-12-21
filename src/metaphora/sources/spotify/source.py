@@ -179,6 +179,7 @@ def parse_track(item: dict[str, Any] | None) -> SourceTrack | None:
     ):
         return None
     album = item.get("album") or {}
+    album_artists = album.get("artists") or []
     return SourceTrack(
         source_id=item["id"],
         title=item.get("name") or "",
@@ -189,4 +190,7 @@ def parse_track(item: dict[str, Any] | None) -> SourceTrack | None:
         track_number=item.get("track_number"),
         disc_number=item.get("disc_number"),
         url=(item.get("external_urls") or {}).get("spotify"),
+        album_artist=(album_artists[0].get("name") or "") if album_artists else "",
+        album_date=album.get("release_date") or None,
+        album_total=album.get("total_tracks"),
     )

@@ -319,6 +319,12 @@ class SyncEngine:
                 s.add(row)
                 existing[t.source_id] = row
             row.title, row.artists, row.album = t.title, list(t.artists), t.album
+            row.album_artist, row.album_date, row.album_total = (
+                t.album_artist,
+                t.album_date,
+                t.album_total,
+            )
+            row.track_number, row.disc_number = t.track_number, t.disc_number
             row.duration_ms, row.isrc, row.url = t.duration_ms, t.isrc, t.url
             row.target_id = r.track.target_id if r.track else None
             row.method, row.score, row.reason = r.method.value, r.score, r.reason

@@ -8,8 +8,10 @@ from pathlib import Path
 
 import mutagen
 
-from metaphora.acquire.inbox import destination
+from metaphora.acquire.inbox import InboxImporter, destination
 from metaphora.acquire.tags import FileTags, write_full_tags
+from metaphora.db.engine import Database
+from metaphora.db.tables import Track
 
 FIXTURE = Path(__file__).parent / "fixtures" / "silence.flac"
 
@@ -72,3 +74,37 @@ def test_trackpad_placeholder() -> None:
         Path("/lib"), "", TAGS, ".flac", layout="{artist}/{album}/{trackpad}{title}{ext}"
     )
     assert dest.name == "03 Beware of Dogs.flac"
+
+
+async def test_enriched_tags_feed_destination_layout(db: Database, tmp_path: Path) -> None:
+    inbox, library = tmp_path / "inbox", tmp_path / "library"
+    inbox.mkdir()
+    library.mkdir()
+    src = inbox / "new.flac"
+    shutil.copy(FIXTURE, src)
+    assert write_full_tags(src, {"title": "One", "artist": "Band", "album": "Album"})
+    async with db.session() as s:
+        s.add(
+            Track(
+                source_id="sp1",
+                title="One",
+                artists=["Band"],
+                album="Album",
+                isrc="GBX123",
+                album_artist="Band",
+                album_date="2019-03-01",
+                album_total=10,
+                track_number=3,
+                disc_number=1,
+            )
+        )
+    imp = InboxImporter(
+        db,
+        inbox,
+        library,
+        settle_seconds=0,
+        layout="{artist}/{album}/{track}-{title}{ext}",
+    )
+    for _ in range(3):
+        await imp.sweep()
+    assert (library / "Band" / "Album" / "03-One.flac").exists()
