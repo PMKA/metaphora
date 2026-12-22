@@ -144,8 +144,16 @@ class DownloadOut(BaseModel):
     match_score: float | None = None
     matched_label: str | None = None
     attempts: list[DownloadAttemptOut] = []
+    candidate_tried: list[dict[str, Any]] = []
+    alternatives: list[dict[str, Any]] = []
+    pinned: bool = False
     created_at: datetime
     updated_at: datetime
+
+
+class CandidateChoiceIn(BaseModel):
+    provider_id: str | None = None
+    skip: bool = False
 
 
 class TidalStatusOut(BaseModel):
@@ -333,6 +341,7 @@ class MatchIgnoredIn(BaseModel):
 
 class MatchQueueIn(BaseModel):
     track_ids: list[str] | None = None
+    source: str | None = None
 
 
 class MatchQueueOut(BaseModel):

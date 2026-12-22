@@ -127,6 +127,18 @@ class FakeApi:
                 return list(tracks)[:limit]
         return list(self.default_search)[:limit]
 
+    async def track(self, track_id: str) -> TidalTrack | None:
+        self.calls.append(f"track:{track_id}")
+        pool = list(self.default_search)
+        for items in self.isrc_map.values():
+            pool.extend(items)
+        for items in self.search_map.values():
+            pool.extend(items)
+        for t in pool:
+            if t.id == track_id:
+                return t
+        return None
+
     async def ping(self) -> None:
         self.calls.append("ping")
 
@@ -147,6 +159,9 @@ def tidal_track(
     isrc: str | None = "TIDALISRC",
     cover_id: str | None = None,
     audio_modes: tuple[str, ...] = (),
+    audio_quality: str = "",
+    stream_ready: bool | None = None,
+    allow_streaming: bool | None = None,
 ) -> TidalTrack:
     return TidalTrack(
         id=tid,
@@ -158,6 +173,9 @@ def tidal_track(
         isrc=isrc,
         cover_id=cover_id,
         audio_modes=audio_modes,
+        audio_quality=audio_quality,
+        stream_ready=stream_ready,
+        allow_streaming=allow_streaming,
     )
 
 

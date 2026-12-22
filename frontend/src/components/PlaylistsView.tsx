@@ -5,6 +5,7 @@ import { ago, friendlyError, pct, plainText } from "../lib/format";
 import { coverAccent, FALLBACK_ACCENT } from "../lib/coverColor";
 import { TrackTable } from "./TrackTable";
 import { State } from "./State";
+import { CandidateList, SourceSelect, sourceSelectionText } from "./SourcePick";
 
 export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; ready: boolean; onSync: () => void }) {
   const lists = useAsync(api.playlists, [syncing], syncing ? 3000 : undefined);
@@ -185,12 +186,25 @@ function PlaylistDetail({
   onBack: () => void;
 }) {
   const tracks = useAsync(() => api.tracks(p.id), [p.id, p.synced_at]);
+  const appStatus = useAsync(api.status, []);
   const missing = p.total - p.matched;
   const synced = p.status === "synced";
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [dl, setDl] = useState<DownloadSettings | null>(null);
   const [queueing, setQueueing] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [candidateBusy, setCandidateBusy] = useState(false);
+  const [picked, setPicked] = useState<Record<string, string>>({});
+  const pickOf = (id: string) => picked[id] ?? "auto";
+  const chosenSource = (id: string) => {
+    const v = pickOf(id);
+    return v === "auto" ? undefined : v;
+  };
+  const cooldownUntil = appStatus.data?.sync.cooldown_until ?? null;
+  const spotifyLimited =
+    cooldownUntil != null && new Date(cooldownUntil).getTime() > Date.now()
+      ? cooldownUntil
+      : null;
 
   useEffect(() => {
     void api.downloadSettings().then(setDl).catch(() => undefined);
@@ -201,6 +215,42 @@ function PlaylistDetail({
       setJobs(await api.downloads());
     } catch {
       /* keep the last known jobs */
+    }
+  };
+
+  const downloadOne = async (
+    trackId: string,
+    title: string,
+    source?: string,
+    retry = false,
+  ) => {
+    setNote(null);
+    try {
+      const { queued } = await api.downloadQueue({ track_ids: [trackId], source, retry });
+      await refreshJobs();
+      setNote(
+        queued > 0
+          ? `Queued ${title} on ${source ?? "the Download order"}.`
+          : `Nothing queued for ${title} (already downloaded, no confident match, or no link).`,
+      );
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const chooseCandidate = async (trackId: string, providerId: string | null) => {
+    setCandidateBusy(true);
+    setNote(null);
+    try {
+      await api.downloadCandidate(
+        trackId,
+        providerId ? { provider_id: providerId } : { skip: true },
+      );
+      await refreshJobs();
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCandidateBusy(false);
     }
   };
 
@@ -306,11 +356,22 @@ function PlaylistDetail({
             >
               Sync this playlist
             </button>
+            {spotifyLimited && (
+              <span className="status-partial t-sub">
+                Spotify sync is rate-limited until{" "}
+                {new Date(spotifyLimited).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}
+                . Sync is paused; Download missing uses stored tracks and still works.
+              </span>
+            )}
             {dl?.enabled &&
               (dl.tidal?.healthy || dl.spotify?.healthy) &&
               missingTracks.length > 0 && (
               <button
                 className="btn primary"
+                title="Queues the stored track list and matches; no Spotify request"
                 disabled={queueing || counts.active > 0 || !p.enabled || !p.present}
                 onClick={async () => {
                   setQueueing(true);
@@ -319,19 +380,15 @@ function PlaylistDetail({
                     const { queued } = await api.downloadQueue({ playlist_ids: [p.id] });
                     await refreshJobs();
                     if (queued > 0) {
-                      setNote(`Queued ${queued} track${queued === 1 ? "" : "s"}. This playlist is re-matched when they're filed.`);
+                      setNote(`Queued ${queued} track${queued === 1 ? "" : "s"} from the stored track list (no Spotify sync). This playlist is re-matched when they're filed.`);
                     } else {
-                      // Nothing new to fetch (already downloaded, no FLAC, or failed earlier):
-                      // still re-match the playlist so tracks that were filed show up.
                       const bits = [
                         counts.done > 0 && `${counts.done} already downloaded`,
                         counts.noFlac > 0 && `${counts.noFlac} have no FLAC at the provider`,
                         counts.refused > 0 && `${counts.refused} had no confident match`,
-                        counts.failed > 0 && `${counts.failed} failed earlier (use retry on the Downloads tab)`,
+                        counts.failed > 0 && `${counts.failed} failed earlier (use retry on the row or Downloads tab)`,
                       ].filter(Boolean);
-                      setNote(`Nothing new to download${bits.length ? ` — ${bits.join(", ")}` : ""}. Re-matching this playlist…`);
-                      await api.sync([p.id], true);
-                      onSync();
+                      setNote(`Nothing new to download${bits.length ? ` — ${bits.join(", ")}` : ""}.`);
                     }
                   } catch (e) {
                     setNote(e instanceof Error ? e.message : "Something went wrong");
@@ -344,7 +401,7 @@ function PlaylistDetail({
                   ? "Queueing…"
                   : counts.active > 0
                     ? `Downloading ${counts.done + counts.noFlac + counts.refused + counts.failed} / ${missingTracks.length}…`
-                    : "Download missing & sync"}
+                    : "Download missing"}
               </button>
             )}
             {p.url && (
@@ -382,7 +439,78 @@ function PlaylistDetail({
         </div>
       </section>
       {tracks.data && tracks.data.length > 0 ? (
-        <TrackTable tracks={tracks.data} numbered onChanged={tracks.reload} />
+        <TrackTable
+          tracks={tracks.data}
+          numbered
+          onChanged={tracks.reload}
+          extraAction={(t) => {
+            if (t.target_id) return null;
+            if (t.ignored) return <span className="faint">ignored — unskip on Missing</span>;
+            const job = jobById.get(t.id);
+            const src = job ? (<span className="tag">{job.pinned ? `${job.source} · chosen` : job.source}</span>) : null;
+            if (job && (job.status === "queued" || job.status === "running")) {
+              return (
+                <span className="faint">
+                  {" "}
+                  {src} {job.status === "queued" ? "queued…" : "downloading…"}
+                </span>
+              );
+            }
+            if (job && job.status === "done") {
+              return <span className="faint"> {src} already downloaded — filing</span>;
+            }
+            if (job && job.status === "needs_review") {
+              return (
+                <span className="status-partial">
+                  {" "}
+                  {src} <b>Not streamable on Tidal</b> — {job.alternatives.length} other{" "}
+                  {job.alternatives.length === 1 ? "version" : "versions"}
+                  <CandidateList
+                    candidates={job.alternatives}
+                    busy={candidateBusy}
+                    onUse={(pid) => void chooseCandidate(t.id, pid)}
+                    onSkip={() => void chooseCandidate(t.id, null)}
+                  />
+                </span>
+              );
+            }
+            const failed = !!job && job.status !== "queued" && job.status !== "running";
+            return (
+              <span className="row-download">
+                <SourceSelect
+                  settings={dl ?? undefined}
+                  value={pickOf(t.id)}
+                  onChange={(v) => setPicked((p) => ({ ...p, [t.id]: v }))}
+                  label={`Source for ${t.title}`}
+                  unresolved
+                />
+                <button
+                  type="button"
+                  className={failed ? "linkish status-failed" : "linkish"}
+                  disabled={!t.url}
+                  title={
+                    !t.url
+                      ? "No track link stored"
+                      : `${failed ? "Retry" : "Download"} using ${sourceSelectionText(dl ?? undefined, pickOf(t.id), true)}${failed && job?.error ? ` · ${job.error}` : ""}`
+                  }
+                  aria-label={`${failed ? "Retry" : "Download"} ${t.title} using ${sourceSelectionText(dl ?? undefined, pickOf(t.id), true)}`}
+                  onClick={() => {
+                    const source = chosenSource(t.id);
+                    void downloadOne(t.id, t.title, source, source === undefined && !!job);
+                  }}
+                >
+                  {failed ? "retry" : "download"}
+                </button>
+                {!t.url && <span className="t-sub status-partial">no track link</span>}
+                {failed && job?.error && (
+                  <span className="t-sub ellip" style={{ maxWidth: 220 }} title={job.error}>
+                    {job.error}
+                  </span>
+                )}
+              </span>
+            );
+          }}
+        />
       ) : tracks.loading && !tracks.data ? (
         <State kind="loading" title="Loading tracks" />
       ) : (

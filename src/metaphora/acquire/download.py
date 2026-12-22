@@ -36,6 +36,7 @@ from metaphora.acquire.tidal import (
     TIDAL_QUALITIES,
     TidalError,
     TidalFetcher,
+    TidalMatch,
     TidalRateLimited,
     TidalUnauthorized,
 )
@@ -95,7 +96,17 @@ def default_bin_path(module_file: Path | None = None, prefix: Path | None = None
 
 DEFAULT_BIN = default_bin_path()
 
-REFUSED_STATUSES = frozenset({"no_flac", "not_found", "no_match", "rate_limited", "blocked"})
+REFUSED_STATUSES = frozenset(
+    {
+        "no_flac",
+        "not_found",
+        "not_streamable",
+        "no_match",
+        "rate_limited",
+        "blocked",
+        "needs_review",
+    }
+)
 LibraryCheck = Callable[[Track], Awaitable[bool]]
 
 
@@ -424,11 +435,35 @@ class Downloader:
         limit: int | None = None,
         retry: bool = False,
         retry_source: str | None = None,
+        pinned_source: str | None = None,
     ) -> int:
-        """Queue tracks for download. Returns how many tracks were newly queued."""
+        """Queue tracks for download. Returns how many tracks were newly queued.
+
+        ``pinned_source`` is a one-off per-row source choice: only that source is
+        used for the job and fallback to another source is disabled.
+        """
         qualities = QUALITIES + TIDAL_QUALITIES
         explicit = quality if quality in qualities else None
         eligible = await self.eligible_sources()
+        pinned: str | None = None
+        if pinned_source:
+            pinned = pinned_source.strip().lower()
+            if pinned not in PROVIDERS:
+                raise ValueError("Unknown download source")
+            label = SOURCE_LABELS.get(pinned, pinned)
+            if not await self.source_enabled(pinned):
+                raise ValueError(f"{label} is disabled in Download order")
+            if await self.source_mode() == "single":
+                single = await self.single_source()
+                if single is not None and single != pinned:
+                    raise ValueError(
+                        f"Single-source mode allows only {SOURCE_LABELS.get(single, single)}"
+                    )
+            if not await self._source_usable(pinned):
+                raise ValueError(f"{label} is not ready right now")
+            sources_to_try = [pinned]
+        else:
+            sources_to_try = eligible
         chosen_quality = {source: await self._job_quality(source, explicit) for source in PROVIDERS}
         added = 0
         async with self.db.session() as s:
@@ -474,6 +509,7 @@ class Downloader:
                             t,
                             candidate.source,
                             chosen_quality.get(candidate.source, ""),
+                            pinned=candidate.pinned,
                         )
                         added += 1
                         continue
@@ -484,7 +520,7 @@ class Downloader:
                     except Exception:
                         log.warning("Library check failed; queueing %s anyway", t.title)
                 by_source = {r.source: r for r in existing}
-                for source in eligible:
+                for source in sources_to_try:
                     row = by_source.get(source)
                     if row is not None and row.status in REFUSED_STATUSES:
                         if (
@@ -496,7 +532,13 @@ class Downloader:
                         else:
                             continue
                     if row is not None:
-                        await self._reset_row(row, t, source, chosen_quality.get(source, ""))
+                        await self._reset_row(
+                            row,
+                            t,
+                            source,
+                            chosen_quality.get(source, ""),
+                            pinned=pinned is not None,
+                        )
                     else:
                         s.add(
                             Download(
@@ -506,6 +548,7 @@ class Downloader:
                                 title=t.title,
                                 artists=list(t.artists or []),
                                 quality=chosen_quality.get(source, ""),
+                                pinned=pinned is not None,
                             )
                         )
                     added += 1
@@ -514,15 +557,64 @@ class Downloader:
             self.wake()
         return added
 
+    async def choose_candidate(
+        self, track_id: str, provider_id: str | None = None, *, skip: bool = False
+    ) -> bool:
+        """Apply a person's choice from the needs-review list, or skip the row."""
+        async with self.db.session() as s:
+            rows = (
+                await s.scalars(
+                    select(Download).where(
+                        Download.source_id == track_id,
+                        Download.source == "tidal",
+                    )
+                )
+            ).all()
+            row = next((r for r in rows if r.status == "needs_review"), None)
+            if row is None:
+                return False
+            now = utcnow()
+            if skip:
+                row.status = "skipped"
+                row.error = "Skipped: not streamable on Tidal"
+                row.alternatives = []
+                row.chosen_candidate_id = None
+                row.updated_at = now
+                await self._record_attempt_in_session(s, track_id, "tidal", "skipped", row.error)
+                return True
+            alts = [
+                a
+                for a in (row.alternatives or [])
+                if isinstance(a, dict) and str(a.get("provider_id")) == provider_id
+            ]
+            if not alts:
+                return False
+            row.status = "queued"
+            row.error = ""
+            row.attempts = []
+            row.chosen_candidate_id = provider_id
+            row.pinned = True
+            row.alternatives = []
+            row.started_at = None
+            row.updated_at = now
+        self.wake()
+        return True
+
     async def _reset_row(
         self,
         row: Download,
         track: Track,
         source: str,
         quality: str,
+        *,
+        pinned: bool = False,
     ) -> None:
         row.status, row.error = "queued", ""
         row.quality = quality
+        row.pinned = pinned
+        row.alternatives = []
+        row.candidate_tried = []
+        row.chosen_candidate_id = None
         row.updated_at = utcnow()
         row.started_at = None
         row.bytes_done = row.bytes_total_est = row.bitrate = None
@@ -582,6 +674,8 @@ class Downloader:
                 )
                 if any(r.status in ("queued", "running", "done") for r in existing):
                     return False
+                if any(r.pinned for r in existing):
+                    return False  # a chosen source job never falls back automatically
                 tried = {r.source for r in existing}
                 source = next((s for s in candidates if s not in tried), None)
                 if source is None:
@@ -977,65 +1071,166 @@ class Downloader:
                     return
             except Exception:
                 log.warning("Library check failed before Tidal download; continuing")
-        try:
-            outcome = await tidal.resolve(track)
-        except TidalRateLimited as exc:
-            until = await self._pause("tidal")
-            log.warning(
-                "Tidal is rate limiting; pausing Tidal until %s (%s)",
-                until.astimezone().strftime("%H:%M"),
-                exc,
-            )
-            await self._finish_and_fallback(
-                job,
-                "rate_limited",
-                "Tidal is rate limiting requests — paused; trying the next source",
-            )
-            return
-        except TidalUnauthorized as exc:
-            until = await self._pause("tidal")
-            log.warning(
-                "Tidal authorization problem; pausing Tidal until %s (%s)",
-                until.astimezone().strftime("%H:%M"),
-                exc,
-            )
-            await self._requeue(
-                job, "Paused: Tidal session needs attention — sign in to Tidal in Setup."
-            )
-            return
-        except TidalError as exc:
-            await self._finish_and_fallback(job, "failed", str(exc)[:500])
-            return
+        if job.chosen_candidate_id:
+            try:
+                chosen_track = await tidal.track(job.chosen_candidate_id)
+            except TidalRateLimited as exc:
+                until = await self._pause("tidal")
+                log.warning(
+                    "Tidal is rate limiting; pausing Tidal until %s (%s)",
+                    until.astimezone().strftime("%H:%M"),
+                    exc,
+                )
+                await self._finish_and_fallback(
+                    job,
+                    "rate_limited",
+                    "Tidal is rate limiting requests — paused; trying the next source",
+                )
+                return
+            except TidalUnauthorized as exc:
+                until = await self._pause("tidal")
+                log.warning(
+                    "Tidal authorization problem; pausing Tidal until %s (%s)",
+                    until.astimezone().strftime("%H:%M"),
+                    exc,
+                )
+                await self._requeue(
+                    job, "Paused: Tidal session needs attention — sign in to Tidal in Setup."
+                )
+                return
+            except TidalError as exc:
+                await self._finish_and_fallback(job, "failed", str(exc)[:500])
+                return
+            if chosen_track is None:
+                await self._finish_and_fallback(
+                    job, "failed", "Chosen Tidal version no longer exists"
+                )
+                return
+            match = TidalMatch(chosen_track.id, "chosen", 100.0, chosen_track)
+        else:
+            try:
+                outcome = await tidal.resolve(track)
+            except TidalRateLimited as exc:
+                until = await self._pause("tidal")
+                log.warning(
+                    "Tidal is rate limiting; pausing Tidal until %s (%s)",
+                    until.astimezone().strftime("%H:%M"),
+                    exc,
+                )
+                await self._finish_and_fallback(
+                    job,
+                    "rate_limited",
+                    "Tidal is rate limiting requests — paused; trying the next source",
+                )
+                return
+            except TidalUnauthorized as exc:
+                until = await self._pause("tidal")
+                log.warning(
+                    "Tidal authorization problem; pausing Tidal until %s (%s)",
+                    until.astimezone().strftime("%H:%M"),
+                    exc,
+                )
+                await self._requeue(
+                    job, "Paused: Tidal session needs attention — sign in to Tidal in Setup."
+                )
+                return
+            except TidalError as exc:
+                await self._finish_and_fallback(job, "failed", str(exc)[:500])
+                return
 
-        record = record_from_outcome(track.source_id, outcome)
-        if record is not None:
-            await upsert_record(self.db, record)
+            record = record_from_outcome(track.source_id, outcome)
+            if record is not None:
+                await upsert_record(self.db, record)
 
-        if outcome.status == "already_in_library":
-            await self._finish(job, "skipped", error=outcome.reason or "Already in the library")
-            return
-        if outcome.status in ("not_found", "no_match"):
-            await self._finish_and_fallback(job, outcome.status, f"Tidal: {outcome.reason}")
-            return
-        match = outcome.match
-        if match is None:
-            await self._finish_and_fallback(job, "failed", "Tidal resolved without a track")
-            return
+            if outcome.status == "already_in_library":
+                await self._finish(job, "skipped", error=outcome.reason or "Already in the library")
+                return
+            if outcome.status in ("not_found", "no_match"):
+                await self._finish_and_fallback(job, outcome.status, f"Tidal: {outcome.reason}")
+                return
+            resolved = outcome.match
+            if resolved is None:
+                await self._finish_and_fallback(job, "failed", "Tidal resolved without a track")
+                return
+            match = resolved
 
-        duplicate = await self._other_tidal_row(job, match.provider_id)
-        if duplicate is not None:
-            await self._finish(
-                job, "skipped", error=f"Same Tidal track as {duplicate} ({match.provider_id})"
-            )
-            return
+        tried: list[dict[str, Any]] = [
+            e for e in (job.candidate_tried or []) if isinstance(e, dict) and e.get("provider_id")
+        ]
+        tried_ids = {str(e["provider_id"]) for e in tried}
+        switched: list[str] = []
 
-        await self._update_match(
-            job,
-            provider_id=match.provider_id,
-            matched_by=match.method,
-            score=match.score,
-            label=match.label,
-        )
+        async def handle_not_streamable(current: TidalMatch) -> bool:
+            """Record this refused copy; True means retry with the new ``match``."""
+            nonlocal match
+            pid = current.provider_id
+            reason = "Tidal won't stream this track — licensed elsewhere"
+            if pid not in tried_ids:
+                tried_ids.add(pid)
+                tried.append({"provider_id": pid, "status": "not_streamable", "reason": reason})
+                await self._save_tidal_review(job, tried=tried)
+            try:
+                alts = await tidal.alternatives(track, exclude_ids=tried_ids)
+            except TidalRateLimited as exc:
+                until = await self._pause("tidal")
+                log.warning(
+                    "Tidal is rate limiting while finding versions; pausing until %s (%s)",
+                    until.astimezone().strftime("%H:%M"),
+                    exc,
+                )
+                await self._finish_and_fallback(
+                    job,
+                    "rate_limited",
+                    "Tidal is rate limiting requests — paused; trying the next source",
+                )
+                return False
+            except TidalUnauthorized as exc:
+                until = await self._pause("tidal")
+                log.warning(
+                    "Tidal authorization problem while finding versions; pausing until %s (%s)",
+                    until.astimezone().strftime("%H:%M"),
+                    exc,
+                )
+                await self._requeue(
+                    job, "Paused: Tidal session needs attention — sign in to Tidal in Setup."
+                )
+                return False
+            except TidalError:
+                alts = []
+            auto = [a for a in alts if a.same_recording]
+            if auto:
+                nxt = auto[0]
+                switched.append(
+                    f"used {current.track.album or current.provider_id} version "
+                    f"{pid} → {nxt.track.id}, same ISRC"
+                )
+                match = TidalMatch(nxt.track.id, "isrc", 100.0, nxt.track)
+                return True
+            different = [a for a in alts if not a.same_recording]
+            if different:
+                payload = [
+                    {
+                        "provider_id": a.track.id,
+                        "title": a.track.title,
+                        "artist": a.track.artist,
+                        "album": a.track.album,
+                        "duration_s": a.track.duration_s,
+                        "isrc": a.track.isrc,
+                        "quality": a.track.audio_quality,
+                        "same_recording": False,
+                        "reason": a.reason,
+                    }
+                    for a in different
+                ]
+                await self._save_tidal_review(job, tried=tried, alternatives=payload)
+                word = "version" if len(payload) == 1 else "versions"
+                await self._finish(
+                    job, "needs_review", f"Not streamable on Tidal — {len(payload)} other {word}"
+                )
+                return False
+            await self._finish_and_fallback(job, "not_streamable", reason)
+            return False
+
         quality = job.quality if job.quality in TIDAL_QUALITIES else await self.tidal_quality()
         staging = self._staging_dir(job)
 
@@ -1044,63 +1239,93 @@ class Downloader:
                 job.source_id, source=job.source, done=done, total=total, bitrate=bitrate
             )
 
-        try:
-            result = await tidal.download(track, match, quality, staging, on_progress)
-        except Exception as exc:
-            shutil.rmtree(staging, ignore_errors=True)
-            await self._finish_and_fallback(job, "failed", f"{exc.__class__.__name__}: {exc}")
-            return
-        if result.status == "done" and result.path is not None:
-            dest = self._move_to_inbox(result.path)
-            shutil.rmtree(staging, ignore_errors=True)
-            if dest is None:
-                await self._finish_and_fallback(
-                    job, "failed", "could not move the file into the inbox"
+        for _attempt in range(10):
+            duplicate = await self._other_tidal_row(job, match.provider_id)
+            if duplicate is not None:
+                await self._finish(
+                    job, "skipped", error=f"Same Tidal track as {duplicate} ({match.provider_id})"
                 )
                 return
-            note = f"ISRC {result.got_isrc or 'none'}"
-            if result.expected_isrc:
-                note += f" (expected {result.expected_isrc})"
-            size = dest.stat().st_size
-            await self._finish(job, "done", error=note[:500], file_name=dest.name, bytes_done=size)
+
+            await self._update_match(
+                job,
+                provider_id=match.provider_id,
+                matched_by=match.method,
+                score=match.score,
+                label=match.label,
+            )
+            try:
+                result = await tidal.download(track, match, quality, staging, on_progress)
+            except Exception as exc:
+                shutil.rmtree(staging, ignore_errors=True)
+                await self._finish_and_fallback(job, "failed", f"{exc.__class__.__name__}: {exc}")
+                return
+            if result.status == "done" and result.path is not None:
+                dest = self._move_to_inbox(result.path)
+                shutil.rmtree(staging, ignore_errors=True)
+                if dest is None:
+                    await self._finish_and_fallback(
+                        job, "failed", "could not move the file into the inbox"
+                    )
+                    return
+                note = f"ISRC {result.got_isrc or 'none'}"
+                if result.expected_isrc:
+                    note += f" (expected {result.expected_isrc})"
+                if result.sample_rate and result.bits:
+                    note += f"; FLAC {result.sample_rate / 1000:.1f} kHz/{result.bits}-bit"
+                if switched:
+                    note = f"{switched[-1]}; {note}"
+                size = dest.stat().st_size
+                await self._finish(
+                    job, "done", error=note[:500], file_name=dest.name, bytes_done=size
+                )
+                return
+            shutil.rmtree(staging, ignore_errors=True)
+            if result.status == "not_streamable" or not match.track.streamable:
+                if await handle_not_streamable(match):
+                    continue
+                return
+            if result.status == "no_flac":
+                await self._finish_and_fallback(
+                    job, "no_flac", "No FLAC on Tidal (only AAC is offered)"
+                )
+                return
+            if result.status == "not_found":
+                await self._finish_and_fallback(job, "not_found", f"Tidal: {result.reason}")
+                return
+            if result.status == "no_match":
+                await self._finish_and_fallback(job, "no_match", f"Tidal: {result.reason}")
+                return
+            if result.status == "rate_limited":
+                until = await self._pause("tidal")
+                log.warning(
+                    "Tidal is rate limiting downloads; pausing Tidal until %s (%s)",
+                    until.astimezone().strftime("%H:%M"),
+                    result.reason,
+                )
+                await self._finish_and_fallback(
+                    job,
+                    "rate_limited",
+                    "Tidal is rate limiting downloads — paused; trying the next source",
+                )
+                return
+            if result.status == "auth_error":
+                until = await self._pause("tidal")
+                log.warning(
+                    "Tidal session problem; pausing Tidal until %s (%s)",
+                    until.astimezone().strftime("%H:%M"),
+                    result.reason,
+                )
+                await self._requeue(
+                    job, "Paused: Tidal session needs attention — sign in to Tidal in Setup."
+                )
+                return
+            await self._finish_and_fallback(job, "failed", result.reason or "Tidal download failed")
             return
         shutil.rmtree(staging, ignore_errors=True)
-        if result.status == "no_flac":
-            await self._finish_and_fallback(
-                job, "no_flac", "No FLAC on Tidal (only AAC is offered)"
-            )
-            return
-        if result.status == "not_found":
-            await self._finish_and_fallback(job, "not_found", f"Tidal: {result.reason}")
-            return
-        if result.status == "no_match":
-            await self._finish_and_fallback(job, "no_match", f"Tidal: {result.reason}")
-            return
-        if result.status == "rate_limited":
-            until = await self._pause("tidal")
-            log.warning(
-                "Tidal is rate limiting downloads; pausing Tidal until %s (%s)",
-                until.astimezone().strftime("%H:%M"),
-                result.reason,
-            )
-            await self._finish_and_fallback(
-                job,
-                "rate_limited",
-                "Tidal is rate limiting downloads — paused; trying the next source",
-            )
-            return
-        if result.status == "auth_error":
-            until = await self._pause("tidal")
-            log.warning(
-                "Tidal session problem; pausing Tidal until %s (%s)",
-                until.astimezone().strftime("%H:%M"),
-                result.reason,
-            )
-            await self._requeue(
-                job, "Paused: Tidal session needs attention — sign in to Tidal in Setup."
-            )
-            return
-        await self._finish_and_fallback(job, "failed", result.reason or "Tidal download failed")
+        await self._finish_and_fallback(
+            job, "failed", "Tidal: tried every alternative version without success"
+        )
 
     def _staging_dir(self, job: Download) -> Path:
         assert self.settings.inbox_dir is not None
@@ -1150,6 +1375,23 @@ class Downloader:
             row.matched_by = matched_by
             row.match_score = score
             row.matched_label = label[:500]
+            row.updated_at = utcnow()
+
+    async def _save_tidal_review(
+        self,
+        job: Download,
+        *,
+        tried: list[dict[str, Any]] | None = None,
+        alternatives: list[dict[str, Any]] | None = None,
+    ) -> None:
+        async with self.db.session() as s:
+            row = await s.get(Download, (job.source_id, job.source))
+            if row is None:
+                return
+            if tried is not None:
+                row.candidate_tried = tried
+            if alternatives is not None:
+                row.alternatives = alternatives
             row.updated_at = utcnow()
 
     # -- shared helpers ---------------------------------------------------------
@@ -1211,7 +1453,8 @@ class Downloader:
     async def _finish_and_fallback(self, job: Download, status: str, error: str = "") -> None:
         """Settle this source's row, then try the next enabled source (once each)."""
         await self._finish(job, status, error=error[:500])
-        await self.enqueue_fallback(job.source_id, job.source or "spotify")
+        if not job.pinned:
+            await self.enqueue_fallback(job.source_id, job.source or "spotify")
 
     async def _requeue(self, job: Download, note: str) -> None:
         async with self.db.session() as s:
@@ -1234,7 +1477,13 @@ class Downloader:
         if status not in ("queued", "running", "done", "skipped") and not error.startswith(
             "Paused:"
         ):
-            note = await self._single_mode_note(job.source or "spotify")
+            source = job.source or "spotify"
+            if job.pinned:
+                label = SOURCE_LABELS.get(source, source)
+                note = f" (chosen source: only {label}; no fallback)"
+                if note not in error:
+                    error = f"{error[: max(0, 500 - len(note))]}{note}".strip()
+            note = await self._single_mode_note(source)
             if note and note not in error:
                 error = f"{error[: max(0, 500 - len(note))]}{note}".strip()
         async with self.db.session() as s:

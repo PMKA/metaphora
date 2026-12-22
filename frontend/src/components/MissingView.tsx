@@ -3,6 +3,7 @@ import { api, type DownloadJob, type Track } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { TrackTable } from "./TrackTable";
 import { State } from "./State";
+import { CandidateList, SourceSelect, sourceSelectionText } from "./SourcePick";
 
 export function MissingView({ lidarr }: { lidarr: boolean }) {
   const missing = useAsync(api.missing, []);
@@ -14,6 +15,14 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const initialParams = new URLSearchParams(location.hash.split("?")[1] ?? "");
   const [playlistFilter, setPlaylistFilter] = useState(initialParams.get("playlist") ?? "all");
   const [query, setQuery] = useState(initialParams.get("q") ?? "");
+  const [picked, setPicked] = useState<Record<string, string>>({});
+  const [reviewOnly, setReviewOnly] = useState(false);
+  const [candidateBusy, setCandidateBusy] = useState(false);
+  const pickOf = (id: string) => picked[id] ?? "auto";
+  const chosenSource = (id: string) => {
+    const value = pickOf(id);
+    return value === "auto" ? undefined : value;
+  };
 
   useEffect(() => {
     const data = settings.data;
@@ -53,6 +62,11 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     const q = query.trim().toLowerCase();
     return rows.filter((t) => {
       if (playlistFilter !== "all" && !t.playlists.includes(playlistFilter)) return false;
+      if (
+        reviewOnly &&
+        !(jobs.data ?? []).some((j) => j.id === t.id && j.status === "needs_review")
+      )
+        return false;
       if (!q) return true;
       return (
         t.title.toLowerCase().includes(q) ||
@@ -60,7 +74,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
         t.artists.some((a) => a.toLowerCase().includes(q))
       );
     });
-  }, [rows, playlistFilter, query]);
+  }, [rows, playlistFilter, query, reviewOnly, jobs.data]);
 
   const albums = new Set(filtered.map((t) => `${t.artists[0]}\u0000${t.album}`)).size;
   const jobsByTrack = new Map<string, DownloadJob[]>();
@@ -89,7 +103,23 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const dlActiveSources = dlSingleMode ? dlEnabledSources.slice(0, 1) : dlEnabledSources;
   const dlNotReady = dlActiveSources.filter((s) => !s.ready);
   const dlHealthy = dlActiveSources.some((s) => s.ready);
-  const hasFilter = playlistFilter !== "all" || query.trim() !== "";
+  const hasFilter = playlistFilter !== "all" || query.trim() !== "" || reviewOnly;
+
+  const chooseCandidate = async (trackId: string, providerId: string | null) => {
+    setCandidateBusy(true);
+    setNote(null);
+    try {
+      await api.downloadCandidate(
+        trackId,
+        providerId ? { provider_id: providerId } : { skip: true },
+      );
+      jobs.reload();
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCandidateBusy(false);
+    }
+  };
 
   const jobDetail = (job: DownloadJob): string =>
     [
@@ -103,9 +133,14 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       .filter(Boolean)
       .join(" · ");
 
-  const downloadOne = async (t: Track) => {
-    await api.downloadQueue({ track_ids: [t.id] });
-    jobs.reload();
+  const downloadOne = async (t: Track, source?: string, retry = false) => {
+    setNote(null);
+    try {
+      await api.downloadQueue({ track_ids: [t.id], source, retry });
+      jobs.reload();
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const [rematching, setRematching] = useState(false);
@@ -206,6 +241,14 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
               >
                 {busy ? "Queuing…" : hasFilter ? `Download ${filtered.length} filtered` : "Download all missing"}
               </button>
+              <label className="faint dl-opt">
+                <input
+                  type="checkbox"
+                  checked={reviewOnly}
+                  onChange={(e) => setReviewOnly(e.target.checked)}
+                />{" "}
+                Needs review
+              </label>
               <label className="faint dl-opt">
                 <input
                   type="number"
@@ -331,13 +374,35 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                     const srcTag = job ? (
                       <span className="tag" title={jobDetail(job)}>
                         {job.source === "tidal" ? "Tidal" : "Spotify"}
+                        {job.pinned ? " · chosen" : ""}
                       </span>
                     ) : null;
                     if (!job)
                       return (
-                        <button type="button" className="linkish" onClick={() => downloadOne(t)}>
-                          download
-                        </button>
+                        <span className="row-download">
+                          <SourceSelect
+                            settings={settings.data}
+                            value={pickOf(t.id)}
+                            onChange={(v) => setPicked((p) => ({ ...p, [t.id]: v }))}
+                            label={`Source for ${t.title}`}
+                            unresolved
+                          />
+                          <button
+                            type="button"
+                            className="linkish"
+                            disabled={!t.url}
+                            title={
+                              !t.url
+                                ? "No track link stored"
+                                : `Download using ${sourceSelectionText(settings.data, pickOf(t.id), true)}`
+                            }
+                            aria-label={`Download ${t.title} using ${sourceSelectionText(settings.data, pickOf(t.id), true)}`}
+                            onClick={() => downloadOne(t, chosenSource(t.id))}
+                          >
+                            download
+                          </button>
+                          {!t.url && <span className="t-sub status-partial">no track link stored</span>}
+                        </span>
                       );
                     const matchText = job.provider_id ? (
                       <span
@@ -374,27 +439,85 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                         <span className="faint"> {srcTag} in inbox, being filed</span>
                       );
                     }
-                    if (job.status === "no_flac")
+                    if (job.status === "needs_review") {
                       return (
                         <span className="status-partial" title={jobDetail(job)}>
                           {" "}
-                          {srcTag} no FLAC on {job.source === "tidal" ? "Tidal" : "Spotify"}
+                          {srcTag} <b>Not streamable on Tidal</b> — {job.alternatives.length}{" "}
+                          other {job.alternatives.length === 1 ? "version" : "versions"}
+                          <CandidateList
+                            candidates={job.alternatives}
+                            busy={candidateBusy}
+                            onUse={(pid) => chooseCandidate(t.id, pid)}
+                            onSkip={() => chooseCandidate(t.id, null)}
+                          />
                         </span>
                       );
-                    if (job.status === "not_found")
+                    }
+                    if (job.status === "not_streamable") {
                       return (
                         <span className="status-partial" title={jobDetail(job)}>
                           {" "}
-                          {srcTag} not on {job.source === "tidal" ? "Tidal" : "Spotify"}
+                          {srcTag} <b>Not streamable on Tidal</b> — licensed elsewhere{" "}
+                          <SourceSelect
+                            settings={settings.data}
+                            value={pickOf(t.id)}
+                            onChange={(v) => setPicked((p) => ({ ...p, [t.id]: v }))}
+                            label={`Source for ${t.title}`}
+                            unresolved
+                          />{" "}
+                          <button
+                            type="button"
+                            className="linkish"
+                            title={`Retry using ${sourceSelectionText(settings.data, pickOf(t.id), true)}`}
+                            aria-label={`Retry ${t.title} using ${sourceSelectionText(settings.data, pickOf(t.id), true)}`}
+                            onClick={() => {
+                              const pickedSource = chosenSource(t.id);
+                              void downloadOne(t, pickedSource, pickedSource === undefined);
+                            }}
+                          >
+                            retry
+                          </button>
                         </span>
                       );
-                    if (job.status === "no_match")
+                    }
+                    if (
+                      job.status === "no_flac" ||
+                      job.status === "not_found" ||
+                      job.status === "no_match"
+                    ) {
+                      const why =
+                        job.status === "no_flac"
+                          ? `no FLAC on ${job.source === "tidal" ? "Tidal" : "Spotify"}`
+                          : job.status === "not_found"
+                            ? `not on ${job.source === "tidal" ? "Tidal" : "Spotify"}`
+                            : "no confident match";
                       return (
                         <span className="status-partial" title={jobDetail(job)}>
                           {" "}
-                          {srcTag} no confident match
+                          {srcTag} {why}{" "}
+                          <SourceSelect
+                            settings={settings.data}
+                            value={pickOf(t.id)}
+                            onChange={(v) => setPicked((p) => ({ ...p, [t.id]: v }))}
+                            label={`Source for ${t.title}`}
+                            unresolved
+                          />{" "}
+                          <button
+                            type="button"
+                            className="linkish"
+                            title={`Retry using ${sourceSelectionText(settings.data, pickOf(t.id), true)}`}
+                            aria-label={`Retry ${t.title} using ${sourceSelectionText(settings.data, pickOf(t.id), true)}`}
+                            onClick={() => {
+                              const pickedSource = chosenSource(t.id);
+                              void downloadOne(t, pickedSource, pickedSource === undefined);
+                            }}
+                          >
+                            retry
+                          </button>
                         </span>
                       );
+                    }
                     if (job.status === "skipped")
                       return (
                         <span className="faint" title={jobDetail(job)}>
@@ -406,11 +529,22 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                       <span>
                         {" "}
                         {srcTag}{" "}
+                        <SourceSelect
+                          settings={settings.data}
+                          value={pickOf(t.id)}
+                          onChange={(v) => setPicked((p) => ({ ...p, [t.id]: v }))}
+                          label={`Source for ${t.title}`}
+                          unresolved
+                        />{" "}
                         <button
                           type="button"
                           className="linkish status-failed"
-                          title={jobDetail(job)}
-                          onClick={() => downloadOne(t)}
+                          title={`Retry using ${sourceSelectionText(settings.data, pickOf(t.id), true)} · ${jobDetail(job)}`}
+                          aria-label={`Retry ${t.title} using ${sourceSelectionText(settings.data, pickOf(t.id), true)}`}
+                          onClick={() => {
+                            const pickedSource = chosenSource(t.id);
+                            void downloadOne(t, pickedSource, pickedSource === undefined);
+                          }}
                         >
                           retry
                         </button>

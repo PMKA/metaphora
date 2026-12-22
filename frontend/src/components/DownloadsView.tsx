@@ -11,6 +11,8 @@ const LABEL: Record<DownloadJob["status"], string> = {
   failed: "Failed",
   no_flac: "No FLAC",
   not_found: "Not found",
+  not_streamable: "Not streamable on Tidal",
+  needs_review: "Needs review",
   no_match: "No confident match",
   skipped: "Already in library",
   rate_limited: "Rate limited",
@@ -24,6 +26,8 @@ const CLASS: Record<DownloadJob["status"], string> = {
   failed: "badge bad",
   no_flac: "badge warn",
   not_found: "badge warn",
+  not_streamable: "badge warn",
+  needs_review: "badge warn",
   no_match: "badge warn",
   skipped: "badge muted",
   rate_limited: "badge warn",
@@ -320,6 +324,7 @@ export function DownloadsView() {
   const retryable = (job: DownloadJob) =>
     job.status === "failed" ||
     job.status === "not_found" ||
+    job.status === "not_streamable" ||
     job.status === "no_match" ||
     job.status === "no_flac" ||
     job.status === "rate_limited" ||
@@ -437,7 +442,11 @@ export function DownloadsView() {
                     <td className="first">
                       <div className="t-title">{j.title}</div>
                       <div className="t-sub">
-                        {j.artists.join(", ")} · <span className="badge muted">{sourceLabel(j.source)}</span>{" "}
+                        {j.artists.join(", ")} ·{" "}
+                        <span className="badge muted">
+                          {sourceLabel(j.source)}
+                          {j.pinned ? " · chosen" : ""}
+                        </span>{" "}
                         <span className="badge muted">{qualityLabel(j.source, j.quality)}</span>
                       </div>
                       <Attempts job={j} />

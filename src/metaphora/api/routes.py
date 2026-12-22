@@ -542,6 +542,9 @@ async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
                 for entry in (r.attempts or [])
                 if isinstance(entry, dict)
             ],
+            pinned=bool(r.pinned),
+            candidate_tried=list(r.candidate_tried or []),
+            alternatives=list(r.alternatives or []),
             created_at=r.created_at,
             updated_at=r.updated_at,
         )
@@ -671,11 +674,21 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
             )
     if not ids:
         return {"queued": 0}
-    return {
-        "queued": await dl.enqueue(
-            ids, quality=body.quality, retry=body.retry, retry_source=body.source
+    if body.source and not body.retry:
+        problem = await _pinned_source_error(svc, body.source)
+        if problem:
+            raise HTTPException(400, problem)
+    try:
+        queued = await dl.enqueue(
+            ids,
+            quality=body.quality,
+            retry=body.retry,
+            retry_source=body.source if body.retry else None,
+            pinned_source=body.source if not body.retry else None,
         )
-    }
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"queued": queued}
 
 
 async def _source_entries(
@@ -869,6 +882,38 @@ async def _spotify_connected(svc: Services) -> bool:
         return await svc.source.auth.connected()
     except Exception:
         return False
+
+
+async def _pinned_source_error(svc: Services, source: str) -> str | None:
+    """Why a per-row source choice cannot be used right now (None when usable)."""
+    entries, mode, single = await _source_entries(svc)
+    name = source.strip().lower()
+    entry = next((e for e in entries if e.name == name), None)
+    if entry is None:
+        return "Unknown download source"
+    if not entry.enabled:
+        return f"{entry.label} is disabled in Download order"
+    if mode == "single" and not entry.allowed:
+        label = next((e.label for e in entries if e.name == single), "another source")
+        return f"Single-source mode allows only {label}"
+    if not entry.ready:
+        return f"{entry.label} is not ready: {entry.detail or entry.state}"
+    return None
+
+
+@router.post("/downloads/{track_id}/candidate")
+async def choose_download_candidate(
+    track_id: str, body: S.CandidateChoiceIn, svc: Svc
+) -> dict[str, int]:
+    """Use a reviewed Tidal alternative for this track, or skip the row."""
+    if svc.downloader is None:
+        raise HTTPException(400, "Downloads are not configured")
+    if not body.skip and not body.provider_id:
+        raise HTTPException(400, "Pick a candidate or skip the row")
+    ok = await svc.downloader.choose_candidate(track_id, body.provider_id, skip=body.skip)
+    if not ok:
+        raise HTTPException(404, "No track waiting for a Tidal version choice")
+    return {"queued": 0 if body.skip else 1}
 
 
 @router.get("/downloads/sources", response_model=S.DownloadSourcesOut)
@@ -1177,7 +1222,14 @@ async def patch_match(track_id: str, body: S.MatchIgnoredIn, svc: Svc) -> None:
 @router.post("/matches/queue", response_model=S.MatchQueueOut)
 async def queue_match_rows(body: S.MatchQueueIn, svc: Svc) -> S.MatchQueueOut:
     dl = _downloader(svc)
-    res = await queue_matches(svc.db, dl, body.track_ids)
+    if body.source:
+        problem = await _pinned_source_error(svc, body.source)
+        if problem:
+            raise HTTPException(400, problem)
+    try:
+        res = await queue_matches(svc.db, dl, body.track_ids, source=body.source)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return S.MatchQueueOut(
         queued=res.queued,
         skipped_not_match=res.skipped_not_match,

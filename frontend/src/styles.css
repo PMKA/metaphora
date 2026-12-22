@@ -699,3 +699,24 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
   .order-card { padding: 12px; }
   .order-state { width: 100%; text-align: left; order: 5; }
 }
+
+/* Per-row source pick (Missing, Matches) */
+.row-download { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.field.source-pick {
+  height: 30px; min-height: 30px; padding: 0 6px; font-size: var(--f-xs);
+  width: auto; max-width: 170px; flex: 0 1 auto;
+}
+@media (max-width: 620px) {
+  .field.source-pick { max-width: 100%; height: 36px; }
+  .row-download { width: 100%; }
+  .row-actions { flex-wrap: wrap; align-items: center; }
+}
+
+/* Tidal alternatives awaiting review */
+.candidate-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.candidate-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.candidate-label { font-size: var(--f-xs); color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .candidate-row { width: 100%; }
+  .candidate-label { width: 100%; }
+}

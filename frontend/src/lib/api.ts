@@ -123,6 +123,8 @@ export type DownloadJob = {
     | "failed"
     | "no_flac"
     | "not_found"
+    | "not_streamable"
+    | "needs_review"
     | "no_match"
     | "skipped"
     | "rate_limited"
@@ -139,6 +141,19 @@ export type DownloadJob = {
   match_score: number | null;
   matched_label: string | null;
   attempts: DownloadAttempt[];
+  candidate_tried: { provider_id?: string; status?: string; reason?: string }[];
+  alternatives: {
+    provider_id: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    duration_s?: number | null;
+    isrc?: string | null;
+    quality?: string;
+    same_recording?: boolean;
+    reason?: string;
+  }[];
+  pinned: boolean;
   created_at: string;
   updated_at: string;
 };
@@ -513,6 +528,8 @@ export const api = {
   }) => call<{ queued: number }>("POST", "/downloads", body),
   downloadPreview: (track_ids: string[]) =>
     call<DownloadPreview[]>("POST", "/downloads/preview", { track_ids }),
+  downloadCandidate: (track_id: string, body: { provider_id?: string; skip?: boolean }) =>
+    call<{ queued: number }>("POST", `/downloads/${track_id}/candidate`, body),
   downloadSettings: () => call<DownloadSettings>("GET", "/downloads/settings"),
   downloadSources: () => call<DownloadSources>("GET", "/downloads/sources"),
   setDownloadSettings: (s: {
@@ -538,8 +555,11 @@ export const api = {
   matches: () => call<MatchRow[]>("GET", "/matches"),
   matchSkip: (trackId: string, ignored: boolean) =>
     call<void>("PATCH", `/matches/${encodeURIComponent(trackId)}`, { ignored }),
-  matchQueue: (track_ids?: string[]) =>
-    call<MatchQueueResult>("POST", "/matches/queue", track_ids ? { track_ids } : {}),
+  matchQueue: (track_ids?: string[], source?: string) =>
+    call<MatchQueueResult>("POST", "/matches/queue", {
+      ...(track_ids ? { track_ids } : {}),
+      ...(source ? { source } : {}),
+    }),
   matchUnqueue: (trackId: string) =>
     call<{ removed: number }>("POST", `/matches/${encodeURIComponent(trackId)}/unqueue`),
   resolveStart: (track_ids?: string[], force = false) =>

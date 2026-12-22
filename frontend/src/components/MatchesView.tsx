@@ -3,6 +3,7 @@ import { api, type MatchRow } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { ago, duration } from "../lib/format";
 import { State } from "./State";
+import { CandidateList, SourceSelect, sourceSelectionText } from "./SourcePick";
 
 const METHOD_LABEL: Record<string, string> = { isrc: "ISRC", exact: "Exact", fuzzy: "Fuzzy" };
 
@@ -23,7 +24,9 @@ function jobText(row: MatchRow): string {
   if (st === "failed") return "Download failed";
   if (st === "skipped") return "Already in library";
   if (st === "no_flac") return "No FLAC";
-  if (st === "not_found" || st === "no_match") return "No confident match";
+  if (st === "not_found" || st === "no_match") return "Not on Tidal";
+  if (st === "not_streamable") return "Not streamable on Tidal";
+  if (st === "needs_review") return "Needs review";
   if (st === "rate_limited") return "Rate limited";
   if (st === "blocked") return "Refused (source settings)";
   return st;
@@ -40,6 +43,8 @@ function jobClass(row: MatchRow): string {
     st === "no_flac" ||
     st === "not_found" ||
     st === "no_match" ||
+    st === "not_streamable" ||
+    st === "needs_review" ||
     st === "rate_limited" ||
     st === "blocked"
   )
@@ -70,6 +75,15 @@ export function MatchesView() {
   const rows = useAsync(api.matches, []);
   const missing = useAsync(api.missing, []);
   const status = useAsync(api.resolveStatus, [], 2000);
+  const settings = useAsync(api.downloadSettings, []);
+  const jobs = useAsync(api.downloads, [], 3000);
+  const jobById = useMemo(
+    () => new Map((jobs.data ?? []).map((j) => [j.id, j])),
+    [jobs.data],
+  );
+  const [picked, setPicked] = useState<Record<string, string>>({});
+  const [reviewOnly, setReviewOnly] = useState(false);
+  const [candidateBusy, setCandidateBusy] = useState(false);
   const [decision, setDecision] = useState("all");
   const [method, setMethod] = useState("all");
   const [reason, setReason] = useState("all");
@@ -118,6 +132,7 @@ export function MatchesView() {
       if (method !== "all" && r.method !== method) return false;
       if (reason !== "all" && r.reason_key !== reason) return false;
       if (playlist !== "all" && !r.playlists.includes(playlist)) return false;
+      if (reviewOnly && jobById.get(r.id)?.status !== "needs_review") return false;
       if (!q) return true;
       return (
         r.title.toLowerCase().includes(q) ||
@@ -126,9 +141,33 @@ export function MatchesView() {
         (r.tidal_artist ?? "").toLowerCase().includes(q)
       );
     });
-  }, [rows.data, decision, method, reason, playlist, query]);
+  }, [rows.data, decision, method, reason, playlist, query, reviewOnly, jobById]);
 
-  const hasFilter = decision !== "all" || method !== "all" || reason !== "all" || playlist !== "all" || query.trim() !== "";
+  const hasFilter =
+    decision !== "all" ||
+    method !== "all" ||
+    reason !== "all" ||
+    playlist !== "all" ||
+    query.trim() !== "" ||
+    reviewOnly;
+
+  const chooseCandidate = async (trackId: string, providerId: string | null) => {
+    setCandidateBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      await api.downloadCandidate(
+        trackId,
+        providerId ? { provider_id: providerId } : { skip: true },
+      );
+      jobs.reload();
+      rows.reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCandidateBusy(false);
+    }
+  };
   const activeJob = (r: MatchRow) =>
     r.job_status === "queued" || r.job_status === "running" || r.job_status === "done";
   const eligible = useMemo(
@@ -168,14 +207,14 @@ export function MatchesView() {
     }
   };
 
-  const queue = async (ids: string[]) => {
+  const queue = async (ids: string[], source?: string) => {
     if (ids.length === 0) return;
     setBusy(true);
     setConfirming(false);
     setError(null);
     setNote(null);
     try {
-      const res = await api.matchQueue(ids);
+      const res = await api.matchQueue(ids, source);
       const skipped = skippedSummary(res);
       setNote(
         `Queued ${res.queued} track${res.queued === 1 ? "" : "s"}` +
@@ -435,6 +474,14 @@ export function MatchesView() {
                     </option>
                   ))}
                 </select>
+                <label className="faint dl-opt">
+                  <input
+                    type="checkbox"
+                    checked={reviewOnly}
+                    onChange={(e) => setReviewOnly(e.target.checked)}
+                  />{" "}
+                  Needs review
+                </label>
                 <input
                   className="field"
                   placeholder="Filter artist or title"
@@ -536,14 +583,33 @@ export function MatchesView() {
                           {!r.in_library && (
                             <div className="row-actions">
                               {r.decision === "match" && !r.ignored && !activeJob(r) && (
-                                <button
-                                  type="button"
-                                  className="linkish"
-                                  disabled={busy}
-                                  onClick={() => void queue([r.id])}
-                                >
-                                  queue
-                                </button>
+                                <>
+                                  <SourceSelect
+                                    settings={settings.data}
+                                    value={picked[r.id] ?? "auto"}
+                                    onChange={(v) =>
+                                      setPicked((p) => ({ ...p, [r.id]: v }))
+                                    }
+                                    label={`Source for ${r.title}`}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="linkish"
+                                    disabled={busy}
+                                    title={`Queue using ${sourceSelectionText(settings.data, picked[r.id] ?? "auto")}`}
+                                    aria-label={`Queue ${r.title} using ${sourceSelectionText(settings.data, picked[r.id] ?? "auto")}`}
+                                    onClick={() =>
+                                      void queue(
+                                        [r.id],
+                                        picked[r.id] && picked[r.id] !== "auto"
+                                          ? picked[r.id]
+                                          : undefined,
+                                      )
+                                    }
+                                  >
+                                    queue
+                                  </button>
+                                </>
                               )}
                               {(r.job_status === "queued" || r.job_status === "running") && (
                                 <button
@@ -554,6 +620,21 @@ export function MatchesView() {
                                 >
                                   unqueue
                                 </button>
+                              )}
+                              {jobById.get(r.id)?.status === "needs_review" && (
+                                <span className="status-partial">
+                                  Not streamable on Tidal —{" "}
+                                  {(jobById.get(r.id)?.alternatives ?? []).length} other{" "}
+                                  {(jobById.get(r.id)?.alternatives ?? []).length === 1
+                                    ? "version"
+                                    : "versions"}
+                                  <CandidateList
+                                    candidates={jobById.get(r.id)?.alternatives ?? []}
+                                    busy={candidateBusy}
+                                    onUse={(pid) => chooseCandidate(r.id, pid)}
+                                    onSkip={() => chooseCandidate(r.id, null)}
+                                  />
+                                </span>
                               )}
                               <button
                                 type="button"

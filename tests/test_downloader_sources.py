@@ -11,11 +11,12 @@ import pytest
 
 from metaphora.acquire.download import Downloader
 from metaphora.acquire.sources import declared_qualities
-from metaphora.acquire.tidal import TidalApi, TidalAuth, TidalFetcher
+from metaphora.acquire.tidal import TidalApi, TidalAuth, TidalFetcher, TidalResolver
 from metaphora.config import Settings
 from metaphora.db.engine import Database
 from metaphora.db.tables import Download
 from tests.test_api import make_app, setup_and_login
+from tests.test_tidal_api import _insert_track
 from tests.test_tidal_downloads import add_track, make_env, match_api, row
 from tests.tidal_helpers import (
     FakeApi,
@@ -350,6 +351,217 @@ async def test_spotify_qualities_declared_menu_never_empty() -> None:
     assert options and options[0].id == "flac" and "FLAC" in options[0].label
 
 
+async def test_resolver_prefers_streamable_same_isrc_copy(tmp_path: Path) -> None:
+    flagged = tidal_track(
+        "3285519",
+        title="Girlfriend",
+        artists=("NSYNC",),
+        album="The Collection",
+        duration_s=200,
+        isrc="TIDALISRC",
+        stream_ready=False,
+        allow_streaming=False,
+    )
+    playable = tidal_track(
+        "33745659",
+        title="Girlfriend",
+        artists=("NSYNC",),
+        album="Celebrity",
+        duration_s=200,
+        isrc="TIDALISRC",
+        stream_ready=True,
+        allow_streaming=True,
+    )
+    api = FakeApi(by_isrc={"TIDALISRC": [flagged, playable]}, default_search=[flagged, playable])
+    track = make_track(
+        "t1",
+        title="Girlfriend",
+        artists=["NSYNC"],
+        album="Celebrity",
+        isrc="TIDALISRC",
+        duration_ms=200000,
+    )
+    outcome = await TidalResolver(api).resolve(track)
+    assert outcome.status == "matched" and outcome.match is not None
+    assert outcome.match.provider_id == "33745659"
+    assert outcome.match.track.streamable is True
+
+
+PRELUDE = (
+    'dir=""\n'
+    'prev=""\n'
+    'for a in "$@"; do\n'
+    '  if [ "$prev" = "-p" ]; then dir="$a"; fi\n'
+    '  prev="$a"\n'
+    "done\n"
+    'mkdir -p "$dir"\n'
+)
+
+
+async def test_not_streamable_same_isrc_switches_silently(tmp_path: Path, db: Database) -> None:
+    await add_track(db, make_track("t1", isrc="TIDALISRC", duration_ms=100))
+    first = tidal_track(
+        "3285519",
+        album="The Collection",
+        duration_s=0,
+        isrc="TIDALISRC",
+        stream_ready=True,
+        allow_streaming=True,
+    )
+    second = tidal_track(
+        "33745659",
+        album="Celebrity",
+        duration_s=0,
+        isrc="TIDALISRC",
+        audio_quality="HIRES_LOSSLESS",
+        stream_ready=True,
+        allow_streaming=True,
+    )
+    api = FakeApi(by_isrc={"TIDALISRC": [first, second]}, default_search=[first, second])
+    good = make_tagged_flac(tmp_path / "good.flac", isrc="TIDALISRC")
+    body = (
+        'case "$*" in\n'
+        '  *"3285519"*) echo "Tidal cannot stream this track" >&2; exit 1 ;;\n'
+        f"  *) cp '{good}' \"$dir/Fake Artist - Fake Song.flac\" ;;\n"
+        "esac\n"
+    )
+    dl, _settings, fetcher = await make_env(db, tmp_path, api=api, tiddl_body=body, tiddl_good=good)
+    assert await dl.enqueue(["t1"], pinned_source="tidal") == 1
+    await dl.start()
+    done = await wait_for(db, "t1", "done", source="tidal")
+    assert "3285519 → 33745659" in done.error
+    assert "same ISRC" in done.error
+    assert any(e.get("provider_id") == "3285519" for e in done.candidate_tried)
+    await dl.stop()
+    await fetcher.close()
+
+
+async def test_not_streamable_different_edition_needs_review(tmp_path: Path, db: Database) -> None:
+    await add_track(db, make_track("t1", isrc="TIDALISRC", duration_ms=100))
+    first = tidal_track("3285519", album="The Collection", duration_s=0, isrc="TIDALISRC")
+    longer = tidal_track(
+        "9999999",
+        title="Fake Song (Live)",
+        album="Live Album",
+        duration_s=10,
+        isrc="TIDALISRC",
+        audio_quality="HIRES_LOSSLESS",
+    )
+    api = FakeApi(by_isrc={"TIDALISRC": [first, longer]}, default_search=[first, longer])
+    good = make_tagged_flac(tmp_path / "good.flac", isrc="TIDALISRC")
+    body = (
+        'case "$*" in\n'
+        '  *"3285519"*) echo "Tidal cannot stream this track" >&2; exit 1 ;;\n'
+        f"  *) cp '{good}' \"$dir/Fake Artist - Fake Song.flac\" ;;\n"
+        "esac\n"
+    )
+    dl, _settings, fetcher = await make_env(db, tmp_path, api=api, tiddl_body=body, tiddl_good=good)
+    assert await dl.enqueue(["t1"]) == 1
+    await dl.start()
+    held = await wait_for(db, "t1", "needs_review", source="tidal")
+    assert "Not streamable on Tidal — 1 other version" in held.error
+    assert len(held.alternatives) == 1
+    alt = held.alternatives[0]
+    assert alt["provider_id"] == "9999999"
+    assert "10 s" in alt["reason"] and "Live" in alt["reason"]
+    assert alt["same_recording"] is False
+    assert await row(db, "t1", "spotify") is None
+    assert dl is not None
+    # Nothing blocks the batch: a second track still downloads on Spotify.
+    await dl.stop()
+    await fetcher.close()
+
+
+async def test_choose_candidate_and_skip_the_row(tmp_path: Path, db: Database) -> None:
+    await add_track(db, make_track("t1", isrc="TIDALISRC", duration_ms=100))
+    first = tidal_track("111", duration_s=0, isrc="TIDALISRC")
+    longer = tidal_track(
+        "222", title="Fake Song (Live)", album="Live Album", duration_s=10, isrc="TIDALISRC"
+    )
+    api = FakeApi(by_isrc={"TIDALISRC": [first, longer]}, default_search=[first, longer])
+    good = make_tagged_flac(tmp_path / "good.flac", isrc="TIDALISRC")
+    body = (
+        'case "$*" in\n'
+        '  *"/111"*) echo "Tidal cannot stream this track" >&2; exit 1 ;;\n'
+        f"  *) cp '{good}' \"$dir/Fake Artist - Fake Song.flac\" ;;\n"
+        "esac\n"
+    )
+    dl, _settings, fetcher = await make_env(db, tmp_path, api=api, tiddl_body=body, tiddl_good=good)
+    await dl.enqueue(["t1"])
+    await dl.start()
+    held = await wait_for(db, "t1", "needs_review", source="tidal")
+    await dl.stop()
+    assert await dl.choose_candidate("t1", "222") is True
+    async with db.session() as s:
+        row2 = await s.get(Download, ("t1", "tidal"))
+        assert row2 is not None and row2.status == "queued"
+        assert row2.chosen_candidate_id == "222" and row2.pinned is True
+        assert row2.alternatives == []
+    # Skip works on a needs_review row and never falls back to Spotify.
+    async with db.session() as s:
+        row2 = await s.get(Download, ("t1", "tidal"))
+        assert row2 is not None
+        row2.status = "needs_review"
+        row2.alternatives = held.alternatives
+    assert await dl.choose_candidate("t1", skip=True) is True
+    async with db.session() as s:
+        row3 = await s.get(Download, ("t1", "tidal"))
+        assert row3 is not None and row3.status == "skipped"
+    assert held.alternatives[0]["provider_id"] == "222"
+    await fetcher.close()
+
+
+async def test_pinned_source_job_has_no_fallback_and_says_so(tmp_path: Path, db: Database) -> None:
+    await add_track(db, make_track("t1", isrc=None, duration_ms=100))
+    api = FakeApi(default_search=[tidal_track("999", title="Fake Song (Live)", duration_s=0)])
+    dl, _settings, fetcher = await make_env(db, tmp_path, api=api)
+    assert await dl.enqueue(["t1"], pinned_source="tidal") == 1
+    tidal_row = await row(db, "t1", "tidal")
+    assert tidal_row is not None and tidal_row.pinned is True
+    await dl.start()
+    refused = await wait_for(db, "t1", "no_match", source="tidal")
+    assert "chosen source" in refused.error and "no fallback" in refused.error
+    await asyncio.sleep(0.3)
+    assert await row(db, "t1", "spotify") is None
+    assert [(a["source"], a["status"]) for a in refused.attempts] == [("tidal", "no_match")]
+    await dl.stop()
+
+    # A per-row pick overrides the order: Spotify is used even though Tidal is first.
+    await add_track(db, make_track("t2", isrc="SPOTIFYISRC", duration_ms=100))
+    assert await dl.enqueue(["t2"], pinned_source="spotify") == 1
+    spotify_row = await row(db, "t2", "spotify")
+    assert spotify_row is not None and spotify_row.pinned is True
+    assert await row(db, "t2", "tidal") is None
+    await dl.start()
+    await wait_for(db, "t2", "done", source="spotify")
+    assert await row(db, "t2", "tidal") is None
+    await dl.stop()
+    await fetcher.close()
+
+
+async def test_pinned_source_validation(tmp_path: Path, db: Database) -> None:
+    await add_track(db, make_track("t1", isrc="SPOTIFYISRC", duration_ms=100))
+    dl, _settings, fetcher = await make_env(
+        db, tmp_path, api=match_api(), spotify_download_enabled=False
+    )
+    with pytest.raises(ValueError, match="disabled"):
+        await dl.enqueue(["t1"], pinned_source="spotify")
+    with pytest.raises(ValueError, match="Unknown"):
+        await dl.enqueue(["t1"], pinned_source="qobuz")
+    await fetcher.close()
+
+    dl2, _settings2, fetcher2 = await make_env(db, tmp_path, api=match_api())
+    await dl2.set_source_order(["tidal", "spotify"])
+    await dl2.set_source_mode("single")
+    with pytest.raises(ValueError, match="Single-source mode"):
+        await dl2.enqueue(["t1"], pinned_source="spotify")
+    await dl2.pause("spotify", 30)
+    await dl2.set_source_order(["spotify", "tidal"])
+    with pytest.raises(ValueError, match="not ready"):
+        await dl2.enqueue(["t1"], pinned_source="spotify")
+    await fetcher2.close()
+
+
 async def test_retry_can_target_a_specific_source_row(tmp_path: Path, db: Database) -> None:
     await add_track(db, make_track("t1", isrc="SPOTIFYISRC", duration_ms=100))
     async with db.session() as s:
@@ -621,6 +833,105 @@ def test_api_spotify_login_route_returns_redirect_and_state(tmp_path: Path) -> N
         assert body["url"] and body["url"].startswith("https://accounts.spotify.com/authorize")
         state = client.get("/api/downloads/sources/spotify/login").json()
         assert state["state"] == "idle"
+
+
+def test_api_pinned_source_and_matches_queue(tmp_path: Path) -> None:
+    tiddl = tmp_path / "tiddl"
+    write_auth(tiddl, token="PIN-SECRET-TOKEN", user_id="55", country="NZ")
+    script = write_script(tmp_path / "tiddl-bin", "exit 0\n")
+    with _login_app(tmp_path, tiddl, script) as client:  # type: ignore[attr-defined]
+        csrf = str(setup_and_login(client)["csrf_token"])
+        headers = {"X-CSRF-Token": csrf}
+        db_path = tmp_path / "metaphora.db"
+        _insert_track(db_path, "t1", isrc="SPOTIFYISRC", duration_ms=100)
+        _insert_track(db_path, "t2", isrc="SPOTIFYISRC", duration_ms=100)
+        import sqlite3
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "INSERT INTO resolve_results (source_id, decision, method, score, reason, "
+                "tidal_id, tidal_title, tidal_artist, tidal_duration_s, tidal_isrc, "
+                "resolver_version, resolved_at, ignored) VALUES "
+                "('t2', 'match', 'isrc', 100.0, '', '123', 'Fake Song', 'Fake Artist', "
+                "200, 'SPOTIFYISRC', 1, '2026-01-01', 0)"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        queued = client.post(
+            "/api/downloads",
+            json={"track_ids": ["t1"], "source": "tidal"},
+            headers=headers,
+        )
+        assert queued.status_code == 202, queued.text
+        assert queued.json()["queued"] == 1
+        jobs = client.get("/api/downloads").json()
+        job = next(j for j in jobs if j["id"] == "t1")
+        assert job["source"] == "tidal" and job["pinned"] is True
+
+        # The Matches queue route honours a per-row source pick too.
+        mq = client.post(
+            "/api/matches/queue",
+            json={"track_ids": ["t2"], "source": "tidal"},
+            headers=headers,
+        )
+        assert mq.status_code == 200, mq.text
+        assert mq.json()["queued"] == 1
+        jobs = client.get("/api/downloads").json()
+        mjob = next(j for j in jobs if j["id"] == "t2")
+        assert mjob["source"] == "tidal" and mjob["pinned"] is True
+
+        # Disabled source is refused with a plain message.
+        off = client.put(
+            "/api/downloads/settings",
+            json={"source_enabled": {"tidal": False}},
+            headers=headers,
+        )
+        assert off.status_code == 200, off.text
+        _insert_track(db_path, "t3", isrc="SPOTIFYISRC", duration_ms=100)
+        denied = client.post(
+            "/api/downloads",
+            json={"track_ids": ["t3"], "source": "tidal"},
+            headers=headers,
+        )
+        assert denied.status_code == 400
+        assert "disabled" in denied.json()["detail"]
+
+
+def test_migration_0009_adds_pinned_column(tmp_path: Path) -> None:
+    import sqlite3
+
+    from alembic import command
+    from alembic.config import Config
+
+    db_dir = Path(__file__).resolve().parents[1] / "src" / "metaphora" / "db"
+    cfg = Config(str(db_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(db_dir / "migrations"))
+    db_path = tmp_path / "old.db"
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    command.upgrade(cfg, "0008")
+    con = sqlite3.connect(db_path)
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(downloads)")}
+        assert "pinned" not in cols
+    finally:
+        con.close()
+    command.upgrade(cfg, "head")
+    con = sqlite3.connect(db_path)
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(downloads)")}
+        assert "pinned" in cols
+    finally:
+        con.close()
+    command.downgrade(cfg, "0008")
+    con = sqlite3.connect(db_path)
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(downloads)")}
+        assert "pinned" not in cols
+    finally:
+        con.close()
 
 
 def test_migration_0008_adds_download_attempts_column(tmp_path: Path) -> None:

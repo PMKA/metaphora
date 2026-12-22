@@ -363,13 +363,20 @@ class QueueResult:
 
 
 async def queue_matches(
-    db: Database, downloader: Downloader, track_ids: list[str] | None = None
+    db: Database,
+    downloader: Downloader,
+    track_ids: list[str] | None = None,
+    *,
+    source: str | None = None,
 ) -> QueueResult:
     """Queue ``decision == match`` rows through the app's normal queue path.
 
     Refused, skipped and in-library rows are never queued; each Tidal track
     id is queued once; tracks with an active or finished job are left alone.
+    ``source`` is a one-off per-row choice: only that source is used for the
+    job and no fallback is allowed (Tidal-id guards apply only for Tidal).
     """
+    explicit = source.strip().lower() if source else None
     result = QueueResult()
     stmt = (
         select(ResolveResult, Track)
@@ -408,6 +415,7 @@ async def queue_matches(
 
     seen_tidal: set[str] = set()
     to_queue: list[str] = []
+    tidal_guards = explicit in (None, "tidal")
     for row, track in picked:
         if row.ignored:
             result.skipped_ignored += 1
@@ -416,7 +424,7 @@ async def queue_matches(
             result.skipped_in_library += 1
             continue
         tidal_id = (row.tidal_id or "").strip()
-        if tidal_id:
+        if tidal_guards and tidal_id:
             if tidal_id in seen_tidal:
                 result.skipped_same_tidal += 1
                 continue
@@ -426,16 +434,20 @@ async def queue_matches(
         ):
             result.skipped_already_queued += 1
             continue
-        if tidal_id and taken_provider.get(tidal_id, track.source_id) != track.source_id:
+        if (
+            tidal_guards
+            and tidal_id
+            and taken_provider.get(tidal_id, track.source_id) != track.source_id
+        ):
             result.skipped_same_tidal += 1
             continue
-        if not track.url or not tidal_id:
+        if not track.url or (tidal_guards and not tidal_id):
             result.skipped_other += 1
             continue
         to_queue.append(track.source_id)
 
     if to_queue:
-        queued = await downloader.enqueue(to_queue)
+        queued = await downloader.enqueue(to_queue, pinned_source=explicit)
         result.queued = queued
         result.skipped_other += max(0, len(to_queue) - queued)
     return result

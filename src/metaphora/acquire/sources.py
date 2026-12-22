@@ -55,8 +55,17 @@ SOURCE_LABELS = {spec.name: spec.label for spec in SOURCE_SPECS}
 # unavailable so the settings UI never shows an empty format menu.
 _DECLARED_QUALITIES: dict[str, tuple[QualityOption, ...]] = {
     "tidal": (
-        QualityOption("high", "FLAC 16-bit / 44.1 kHz", "Standard lossless (Tidal HiFi)"),
-        QualityOption("max", "FLAC up to 24-bit / 192 kHz", "Hi-res, needs Tidal HiFi Plus"),
+        QualityOption(
+            "high",
+            "High — FLAC 16-bit / 44.1 kHz (CD lossless)",
+            "Standard lossless (Tidal HiFi); never lossy",
+        ),
+        QualityOption(
+            "max",
+            "Max — FLAC up to 24-bit / 192 kHz; CD FLAC where hi-res isn't available; never lossy",
+            "Ceiling, not a demand: floor is FLAC 16-bit / 44.1 kHz; a track with no "
+            "FLAC is refused (no AAC/M4A)",
+        ),
     ),
     "spotify": (QualityOption("flac", "FLAC (lossless)", "spotify-lossless; FLAC only"),),
 }

@@ -33,6 +33,7 @@ from typing import Any, Literal
 import httpx
 import mutagen
 from mutagen.flac import FLAC, Picture
+from rapidfuzz import fuzz
 
 from metaphora.acquire.sources import QualityOption, declared_qualities
 from metaphora.acquire.tags import read_tags, write_full_tags
@@ -43,6 +44,7 @@ from metaphora.core.matching import (
     MatcherConfig,
     artist_keys,
     clean_title,
+    version_words,
 )
 from metaphora.core.models import LibraryTrack, MatchMethod, SourceTrack
 from metaphora.db.tables import Track
@@ -74,6 +76,15 @@ _UNAVAILABLE_RE = re.compile(
     r"can'?t\s*stream|not\s+available|unavailable|does\s+not\s+exist|track\s+not\s+found|\b404\b",
     re.IGNORECASE,
 )
+_NOT_STREAMABLE_RE = re.compile(
+    r"can(?:'t|not)\s*stream|not\s+streamable|won'?t\s+stream|cannot\s+be\s+streamed|"
+    r"licen[cs]ed\s+elsewhere",
+    re.IGNORECASE,
+)
+
+
+def is_tidal_not_streamable(text: str) -> bool:
+    return bool(_NOT_STREAMABLE_RE.search(text))
 
 
 def is_tidal_rate_limit(text: str) -> bool:
@@ -251,6 +262,14 @@ class TidalTrack:
     album_total: int | None = None
     cover_id: str | None = None
     audio_modes: tuple[str, ...] = ()
+    audio_quality: str = ""
+    stream_ready: bool | None = None
+    allow_streaming: bool | None = None
+
+    @property
+    def streamable(self) -> bool:
+        """False only when Tidal explicitly flags this copy as not streamable."""
+        return self.stream_ready is not False and self.allow_streaming is not False
 
     @property
     def artist(self) -> str:
@@ -292,6 +311,18 @@ def _audio_modes(value: Any) -> tuple[str, ...]:
     if not isinstance(value, list):
         return ()
     return tuple(str(mode).strip() for mode in value if isinstance(mode, str) and mode.strip())
+
+
+def _audio_quality(data: dict[str, Any]) -> str:
+    quality = str(data.get("audioQuality") or "").strip()
+    meta = data.get("mediaMetadata")
+    if isinstance(meta, dict):
+        tags = meta.get("tags")
+        if isinstance(tags, list) and any(str(tag).upper() == "HIRES_LOSSLESS" for tag in tags):
+            quality = quality or "HIRES_LOSSLESS"
+        elif not quality:
+            quality = str(meta.get("audioQuality") or "").strip()
+    return quality
 
 
 def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
@@ -336,6 +367,11 @@ def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
         disc_number=data.get("volumeNumber") if isinstance(data.get("volumeNumber"), int) else None,
         cover_id=_clean_cover_id(album_data.get("cover")),
         audio_modes=_audio_modes(data.get("audioModes")),
+        audio_quality=_audio_quality(data),
+        stream_ready=data.get("streamReady") if isinstance(data.get("streamReady"), bool) else None,
+        allow_streaming=(
+            data.get("allowStreaming") if isinstance(data.get("allowStreaming"), bool) else None
+        ),
     )
 
 
@@ -531,6 +567,13 @@ class TidalMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class TidalAlternative:
+    track: TidalTrack
+    same_recording: bool
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class RejectedCandidate:
     """A Tidal candidate that was considered and refused, and why."""
 
@@ -651,12 +694,37 @@ class TidalResolver:
                 if sane:
                     index = LibraryIndex(t.as_library_track() for t in sane)
                     result = Matcher(index, self.config).match(source)
+                    chosen = (
+                        next(
+                            (
+                                t
+                                for t in sane
+                                if result.matched
+                                and result.track is not None
+                                and t.id == result.track.target_id
+                            ),
+                            None,
+                        )
+                        if result.matched
+                        else None
+                    )
+                    if chosen is not None and not chosen.streamable:
+                        # Prefer a streamable copy of the same recording when Tidal flags one not.
+                        streamable = [t for t in sane if t.streamable]
+                        if streamable:
+                            r2 = Matcher(
+                                LibraryIndex(t.as_library_track() for t in streamable),
+                                self.config,
+                            ).match(source)
+                            if r2.matched and r2.track is not None:
+                                chosen = next(t for t in streamable if t.id == r2.track.target_id)
+                                result = r2
                     if (
-                        result.matched
+                        chosen is not None
+                        and result.matched
                         and result.method == MatchMethod.ISRC
                         and result.track is not None
                     ):
-                        chosen = next(t for t in sane if t.id == result.track.target_id)
                         return ResolveOutcome(
                             "matched",
                             TidalMatch(chosen.id, "isrc", 100.0, chosen),
@@ -734,6 +802,16 @@ class TidalResolver:
         result = Matcher(index, self.config).match(source)
         if result.matched and result.track is not None:
             chosen = next(t for t in candidates if t.id == result.track.target_id)
+            if not chosen.streamable:
+                # Never pick a flagged copy when a streamable equivalent passes the rules.
+                streamable = [t for t in candidates if t.streamable]
+                if streamable:
+                    r2 = Matcher(
+                        LibraryIndex(t.as_library_track() for t in streamable), self.config
+                    ).match(source)
+                    if r2.matched and r2.track is not None:
+                        chosen = next(t for t in streamable if t.id == r2.track.target_id)
+                        result = r2
             if result.method == MatchMethod.ISRC:
                 method = "isrc"
             elif result.method == MatchMethod.EXACT:
@@ -755,6 +833,93 @@ class TidalResolver:
             seen.add(rejected_track.id)
             rejected.append(RejectedCandidate(rejected_track, candidate.reason or reason))
         return ResolveOutcome("no_match", reason=reason, rejected=tuple(rejected))
+
+    async def alternatives(
+        self, track: Track, exclude_ids: set[str] | None = None
+    ) -> list[TidalAlternative]:
+        """Other Tidal candidates worth offering after the chosen copy cannot be fetched.
+
+        ``same_recording`` is True only for the same ISRC within the exact duration
+        tolerance (safe to switch to silently). Everything else is another edition
+        (longer, live/remaster/remix, different ISRC) and needs a person to choose.
+        """
+        exclude = {i for i in (exclude_ids or set()) if i}
+        source = self._source_track(track)
+        src_isrc = (track.isrc or "").strip().upper()
+        checker = Matcher(LibraryIndex(()), self.config)
+        pool: list[TidalTrack] = []
+        seen: set[str] = set(exclude)
+
+        def add(items: list[TidalTrack]) -> None:
+            for t in items:
+                if not t.id or t.id in seen or t.atmos_only:
+                    continue
+                seen.add(t.id)
+                pool.append(t)
+
+        if src_isrc:
+            try:
+                add(await self.api.by_isrc(src_isrc))
+            except (TidalRateLimited, TidalUnauthorized):
+                raise
+            except TidalError:
+                pass
+        query = " ".join(p for p in (track.title, source.primary_artist) if p).strip()
+        try:
+            found = await self.api.search(query, limit=15) if query else []
+            if not found and source.primary_artist:
+                found = await self.api.search(track.title, limit=15)
+            add(found)
+        except (TidalRateLimited, TidalUnauthorized):
+            raise
+        except TidalError:
+            pass
+
+        src_base = " ".join(
+            w for w in clean_title(track.title).split() if w not in version_words(track.title)
+        )
+        src_artists = artist_keys(source.artists)
+        out: list[TidalAlternative] = []
+        for t in pool:
+            cand_base = " ".join(
+                w for w in clean_title(t.title).split() if w not in version_words(t.title)
+            )
+            title_sim = max(
+                fuzz.ratio(src_base, cand_base), fuzz.token_sort_ratio(src_base, cand_base)
+            )
+            cand_artists = artist_keys(t.artists)
+            artist_sim = max(
+                (fuzz.token_sort_ratio(a, b) for a in src_artists for b in cand_artists),
+                default=0.0,
+            )
+            if title_sim < self.config.fuzzy_min_score or artist_sim < self.config.fuzzy_min_artist:
+                continue
+            same_isrc = bool(src_isrc) and (t.isrc or "").strip().upper() == src_isrc
+            within = _within_duration(
+                track.duration_ms, t.duration_s, self.config.exact_duration_tolerance_s
+            )
+            sanity = checker.isrc_sanity_problem(source, t.as_library_track())
+            if same_isrc and not sanity and within:
+                out.append(TidalAlternative(t, True, "same ISRC"))
+                continue
+            reasons: list[str] = []
+            if t.duration_s is not None and track.duration_ms is not None:
+                diff = t.duration_s - track.duration_ms / 1000.0
+                if abs(diff) > self.config.exact_duration_tolerance_s:
+                    reasons.append(f"{diff:+.0f} s")
+            extra_versions = version_words(t.title) - version_words(track.title)
+            if extra_versions:
+                reasons.append(" ".join(sorted(extra_versions)).title().replace("Rmx", "Remix"))
+            if not reasons:
+                if sanity:
+                    reasons.append(sanity)
+                elif not same_isrc and t.isrc:
+                    reasons.append("different ISRC")
+                else:
+                    reasons.append("another edition")
+            out.append(TidalAlternative(t, False, ", ".join(reasons)))
+        out.sort(key=lambda a: (not a.same_recording, a.reason))
+        return out
 
 
 # -- fetch and verification ----------------------------------------------------
@@ -943,7 +1108,14 @@ class TidalDeviceLogin:
 @dataclass(frozen=True, slots=True)
 class TidalDownload:
     status: Literal[
-        "done", "no_flac", "not_found", "no_match", "rate_limited", "auth_error", "failed"
+        "done",
+        "no_flac",
+        "not_found",
+        "not_streamable",
+        "no_match",
+        "rate_limited",
+        "auth_error",
+        "failed",
     ]
     reason: str = ""
     path: Path | None = None
@@ -1202,6 +1374,14 @@ class TidalFetcher:
     async def resolve(self, track: Track) -> ResolveOutcome:
         return await self.resolver.resolve(track)
 
+    async def alternatives(
+        self, track: Track, exclude_ids: set[str] | None = None
+    ) -> list[TidalAlternative]:
+        return await self.resolver.alternatives(track, exclude_ids)
+
+    async def track(self, track_id: str) -> TidalTrack | None:
+        return await self.api.track(track_id)
+
     async def download(
         self,
         track: Track,
@@ -1303,7 +1483,11 @@ class TidalFetcher:
                 return TidalDownload("rate_limited", detail)
             if is_tidal_auth_error(text):
                 return TidalDownload("auth_error", detail)
-            if is_tidal_unavailable(text) or "can't stream" in text.casefold():
+            if is_tidal_not_streamable(text) or "can't stream" in text.casefold():
+                return TidalDownload(
+                    "not_streamable", "Tidal won't stream this track — licensed elsewhere"
+                )
+            if is_tidal_unavailable(text):
                 return TidalDownload("not_found", "Tidal cannot stream this track")
             return TidalDownload("failed", detail)
 
@@ -1331,6 +1515,10 @@ class TidalFetcher:
             return TidalDownload("auth_error", self._first_match(text, _AUTH_RE) or detail)
         if is_tidal_rate_limit(text):
             return TidalDownload("rate_limited", self._first_match(text, _RATE_RE) or detail)
+        if is_tidal_not_streamable(text):
+            return TidalDownload(
+                "not_streamable", "Tidal won't stream this track — licensed elsewhere"
+            )
         if is_tidal_unavailable(text):
             return TidalDownload("not_found", "Tidal does not carry this track")
         return TidalDownload("failed", detail)
