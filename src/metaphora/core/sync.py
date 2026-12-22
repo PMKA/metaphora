@@ -172,15 +172,26 @@ class SyncEngine:
             return run_id
 
     async def refresh_playlists(self) -> list[SourcePlaylistSummary]:
-        """Fetch the source's playlist list and store it, without syncing."""
+        """Fetch the source's playlist list and store it, without syncing.
+
+        A playlist seen for the first time is tracked as before. With auto-follow on
+        it is also flagged as auto-followed so the Auto panel can list it and offer
+        an Unfollow; an existing playlist's followed state is never changed here.
+        """
         summaries = await self.source.list_playlists()
+        auto_follow = await DbKeyValueStore(self.db, prefix="dl:").get("auto_follow") == "1"
         seen = {p.source_id for p in summaries}
         async with self.db.session() as s:
             rows = {p.source_id: p for p in (await s.scalars(select(Playlist))).all()}
             for p in summaries:
                 row = rows.get(p.source_id)
                 if row is None:
-                    row = Playlist(source_id=p.source_id, enabled=True, status="new")
+                    row = Playlist(
+                        source_id=p.source_id,
+                        enabled=True,
+                        status="new",
+                        auto_followed=auto_follow,
+                    )
                     s.add(row)
                 row.name, row.description, row.owner = p.name, p.description, p.owner
                 row.owned_by_user, row.url, row.image_url = p.owned_by_user, p.url, p.image_url

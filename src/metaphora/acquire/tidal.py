@@ -266,6 +266,7 @@ class TidalTrack:
     audio_quality: str = ""
     stream_ready: bool | None = None
     allow_streaming: bool | None = None
+    album_id: str = ""
 
     @property
     def streamable(self) -> bool:
@@ -373,6 +374,90 @@ def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
         allow_streaming=(
             data.get("allowStreaming") if isinstance(data.get("allowStreaming"), bool) else None
         ),
+        album_id=str(album_data.get("id") or "") if album_data.get("id") is not None else "",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class TidalAlbum:
+    """A Tidal release (album, EP or single) with its ordered tracks."""
+
+    id: str
+    title: str
+    artist: str
+    album_artist: str = ""
+    year: str | None = None
+    track_total: int = 0
+    cover_id: str | None = None
+    tracks: tuple[TidalTrack, ...] = ()
+
+
+def _album_from_v1(data: dict[str, Any]) -> TidalAlbum:
+    artist = ""
+    artist_data = data.get("artist")
+    if isinstance(artist_data, dict):
+        artist = str(artist_data.get("name") or "").strip()
+    artists_data = data.get("artists")
+    if not artist and isinstance(artists_data, list):
+        for entry in artists_data:
+            if isinstance(entry, dict) and str(entry.get("name") or "").strip():
+                artist = str(entry["name"]).strip()
+                break
+    release_date = str(data.get("releaseDate") or "").strip()
+    year = release_date[:4] if len(release_date) >= 4 else (release_date or None)
+    cover_id = _clean_cover_id(data.get("cover"))
+    album_ref: dict[str, Any] = {
+        "id": data.get("id"),
+        "title": str(data.get("title") or ""),
+        "cover": data.get("cover"),
+        "artist": data.get("artist") or {},
+    }
+    items = data.get("items")
+    item_list = items if isinstance(items, list) else []
+    tracks: list[TidalTrack] = []
+    for raw in item_list:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            continue
+        entry = dict(raw)
+        if not isinstance(entry.get("album"), dict):
+            entry["album"] = album_ref
+        parsed = _track_from_v1(entry)
+        tracks.append(
+            TidalTrack(
+                id=parsed.id,
+                title=parsed.title,
+                artists=parsed.artists or ((artist,) if artist else ()),
+                album=parsed.album or str(data.get("title") or ""),
+                album_artist=parsed.album_artist or artist,
+                duration_s=parsed.duration_s,
+                isrc=parsed.isrc,
+                track_number=parsed.track_number,
+                disc_number=parsed.disc_number,
+                album_date=parsed.album_date or release_date or None,
+                album_total=parsed.album_total
+                or (
+                    data.get("numberOfTracks")
+                    if isinstance(data.get("numberOfTracks"), int)
+                    else None
+                ),
+                cover_id=parsed.cover_id or cover_id,
+                audio_modes=parsed.audio_modes,
+                audio_quality=parsed.audio_quality,
+                stream_ready=parsed.stream_ready,
+                allow_streaming=parsed.allow_streaming,
+                album_id=str(data.get("id") or ""),
+            )
+        )
+    total = data.get("numberOfTracks")
+    return TidalAlbum(
+        id=str(data.get("id") or ""),
+        title=str(data.get("title") or ""),
+        artist=artist,
+        album_artist=artist,
+        year=year,
+        track_total=total if isinstance(total, int) and total > 0 else len(tracks),
+        cover_id=cover_id,
+        tracks=tuple(tracks),
     )
 
 
@@ -536,6 +621,16 @@ class TidalApi:
             return []
         tracks = [_track_from_v1(item) for item in items if isinstance(item, dict)]
         return [t for t in tracks if t.id][:limit]
+
+    async def album(self, album_id: str) -> TidalAlbum | None:
+        """Load a release with its track list (album, EP or single)."""
+        _, country = await self._token_and_country()
+        try:
+            data = await self._get_json(f"{API_V1}/albums/{album_id}", {"countryCode": country})
+        except TidalUnavailable:
+            return None
+        parsed = _album_from_v1(data)
+        return parsed if parsed.id else None
 
     async def ping(self) -> None:
         """A cheap authenticated call used by the Setup 'Test connection' button."""
@@ -921,6 +1016,76 @@ class TidalResolver:
             out.append(TidalAlternative(t, False, ", ".join(reasons)))
         out.sort(key=lambda a: (not a.same_recording, a.reason))
         return out
+
+    async def releases_for(
+        self,
+        track: Track,
+        matched: TidalTrack | None = None,
+        *,
+        limit: int = 8,
+    ) -> list[TidalAlbum]:
+        """Every release this recording appears on, with its full track list.
+
+        Built from the matched copy plus other Tidal copies of the same recording
+        (same ISRC) and a title+artist search, so a track matched on a compilation
+        can also be filled from its studio album.
+        """
+        source = self._source_track(track)
+        src_isrc = (track.isrc or "").strip().upper()
+        checker = Matcher(LibraryIndex(()), self.config)
+        album_ids: list[str] = []
+
+        def want(album_id: str | None) -> None:
+            if album_id and album_id not in album_ids and len(album_ids) < limit:
+                album_ids.append(album_id)
+
+        if matched is not None:
+            want(matched.album_id)
+        if src_isrc:
+            try:
+                for hit in await self.api.by_isrc(src_isrc):
+                    if hit.atmos_only:
+                        continue
+                    if checker.isrc_sanity_problem(source, hit.as_library_track()):
+                        continue
+                    want(hit.album_id)
+            except (TidalRateLimited, TidalUnauthorized):
+                raise
+            except TidalError:
+                pass
+        query = " ".join(p for p in (track.title, source.primary_artist) if p).strip()
+        try:
+            found = await self.api.search(query, limit=15) if query else []
+        except (TidalRateLimited, TidalUnauthorized):
+            raise
+        except TidalError:
+            found = []
+        src_base = clean_title(track.title)
+        src_artists = artist_keys(source.artists)
+        for hit in found:
+            if not hit.album_id or hit.atmos_only:
+                continue
+            if clean_title(hit.title) != src_base:
+                continue
+            if src_artists and not (artist_keys(hit.artists) & src_artists):
+                continue
+            want(hit.album_id)
+
+        albums: list[TidalAlbum] = []
+        seen: set[str] = {a.id for a in albums}
+        for album_id in album_ids:
+            if album_id in seen:
+                continue
+            try:
+                album = await self.api.album(album_id)
+            except (TidalRateLimited, TidalUnauthorized):
+                raise
+            except TidalError:
+                album = None
+            if album is not None and album.id not in seen:
+                seen.add(album.id)
+                albums.append(album)
+        return albums
 
 
 # -- fetch and verification ----------------------------------------------------
@@ -1442,6 +1607,14 @@ class TidalFetcher:
     async def track(self, track_id: str) -> TidalTrack | None:
         return await self.api.track(track_id)
 
+    async def album(self, album_id: str) -> TidalAlbum | None:
+        return await self.api.album(album_id)
+
+    async def releases_for(
+        self, track: Track, matched: TidalTrack | None = None, *, limit: int = 8
+    ) -> list[TidalAlbum]:
+        return await self.resolver.releases_for(track, matched, limit=limit)
+
     async def download(
         self,
         track: Track,
@@ -1771,6 +1944,7 @@ __all__ = [
     "TIDAL_QUALITIES",
     "RejectedCandidate",
     "ResolveOutcome",
+    "TidalAlbum",
     "TidalApi",
     "TidalAuth",
     "TidalAuthState",

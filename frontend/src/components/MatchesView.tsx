@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { api, type MatchRow } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { ago, duration } from "../lib/format";
+import { AlbumFillPanel } from "./AlbumFill";
 import { State } from "./State";
 import { CandidateList, SourceSelect, sourceSelectionText } from "./SourcePick";
 
@@ -93,6 +94,7 @@ export function MatchesView() {
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  const [albumOpen, setAlbumOpen] = useState<string | null>(null);
   const wasRunning = useRef(false);
 
   const live = status.data;
@@ -523,7 +525,8 @@ export function MatchesView() {
                   </thead>
                   <tbody>
                     {filtered.map((r) => (
-                      <tr key={r.id} className={r.ignored ? "ignored-row" : ""}>
+                      <Fragment key={r.id}>
+                      <tr className={r.ignored ? "ignored-row" : ""}>
                         <td className="first" data-label="Spotify">
                           <div className="t-title">{r.title}</div>
                           <div className="t-sub">
@@ -636,6 +639,17 @@ export function MatchesView() {
                                   />
                                 </span>
                               )}
+                              {r.decision === "match" && !r.ignored && (
+                                <button
+                                  type="button"
+                                  className="linkish"
+                                  onClick={() =>
+                                    setAlbumOpen(albumOpen === r.id ? null : r.id)
+                                  }
+                                >
+                                  {albumOpen === r.id ? "close album" : "album…"}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="linkish"
@@ -648,6 +662,46 @@ export function MatchesView() {
                           )}
                         </td>
                       </tr>
+                      {albumOpen === r.id && (
+                        <tr className="album-detail-row">
+                          <td colSpan={6}>
+                            <AlbumFillPanel
+                              track={{
+                                position: null,
+                                id: r.id,
+                                title: r.title,
+                                artists: r.artists,
+                                album: r.album,
+                                duration_ms: r.duration_ms,
+                                isrc: r.isrc,
+                                url: null,
+                                method: "none",
+                                score: 0,
+                                reason: "",
+                                matched: null,
+                                target_id: r.in_library ? "library" : null,
+                                ignored: r.ignored,
+                                candidates: [],
+                                links: [],
+                                playlists: r.playlists,
+                              }}
+                              source={
+                                picked[r.id] && picked[r.id] !== "auto"
+                                  ? picked[r.id]
+                                  : undefined
+                              }
+                              albumMode={settings.data?.album_mode}
+                              onDone={(msg) => {
+                                setAlbumOpen(null);
+                                rows.reload();
+                                jobs.reload();
+                                if (msg) setNote(msg);
+                              }}
+                            />
+                          </td>
+                        </tr>
+                      )}
+                      </Fragment>
                     ))}
                   </tbody>
                 </table>

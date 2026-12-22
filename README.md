@@ -30,6 +30,41 @@ Metaphora can also download missing tracks itself and drop them into the import 
 
 The **Matches** tab is the review screen for those stored Tidal decisions: each row shows the Spotify track, the Tidal candidate (title, artist, duration, id), the method badge and score, the decision with a plain-English reason, filters (decision, method, reason, playlist, text) and actions to queue matches, skip/unskip a row, or unqueue it. Every Missing, Matches and playlist-detail row also has a small source pick beside its download/queue button: `Auto` follows the Download order (the select shows which source it resolves to, e.g. `Auto · Tidal`, or `(on download)` when the match happens at download time) or you can pick one enabled source for that job only — no fallback, and the chosen source is marked on the Downloads row. Disabled or unhealthy sources are greyed out with the reason; a row that cannot be downloaded says why (no track link, refused, already done). **Resolve missing** runs the same resolver in the background with progress and resumes from the store; **Queue matches** only takes `match` rows, confirms the count first, and goes through the normal queue path so the existing guards (already in library, already queued, same Tidal id once) still apply. On the playlist detail page, **Download missing** queues the stored track list and matches without any Spotify request (so it still works while Spotify syncs are rate-limited), while **Sync this playlist** refreshes the tracklist from Spotify and shows its own rate-limit state. The **Downloads** tab opens with a batch progress panel — queued/running/done/failed/refused counts, tracks per hour over the last hour, ETA, GB so far with average MB/track, pause/resume for both providers and the last error — for long runs on a phone. `POST /api/downloads/pause` and `/api/downloads/resume` remain available for scripts. The Account tab has a **Text size** setting (Compact / Default / Large) that scales the interface and is saved in the browser.
 
+**Album fill.** The **More** menu on a Missing or Matches row can also queue the whole
+album of the matched Tidal release. It shows the matched release (album, year, track
+count, how many tracks are already in your library), a release picker when the matched
+copy is a compilation or single (the studio album is the default), the track list with
+what is already owned, and a cost line (≈ MB, ≈ minutes at the Tidal hourly cap). The
+primary button queues the song plus the missing album tracks; "Queue song only" queues
+just the song. Album tracks go through the normal resolve/verify path (FLAC only, tags
+and ISRC/title/artist/duration ±5 s checked before filing) and tracks already in the
+library (Navidrome ISRC, then title+artist+album) are skipped; existing tracks are never
+re-downloaded. One album is one job group: `downloads` rows carry `album_group_id` and
+an `album_groups` row holds the album title, artist, year and track count, so the
+**Downloads** tab shows a group row ("Album · artist — title · N of M to fetch · N
+already in library") with progress, Pause and Cancel for the group and its child track
+rows underneath; pausing or cancelling a group stops its remaining jobs only. Queueing
+an album that is already queued or downloading reuses its group and only adds tracks
+that are still missing. When rows are selected on Missing a bulk bar offers **Queue
+songs** and **Queue songs + albums**, showing the extra track count, size and time
+before you confirm. Setup → **Albums** sets what happens when you download a single
+song: **Song only**, **Ask each time** (default: the row's More panel) or **Always whole
+album**; it is saved per household in the database.
+
+**Auto.** Setup → **Auto** wires the scheduled sync to a safe automatic fetcher. With
+**Auto-fetch new tracks** on (off by default), each scheduled sync mirrors the followed
+playlists as before and then queues tracks that are genuinely new: only tracks first
+seen after auto was switched on and never queued before, so the pre-existing backlog is
+never touched. The per-sync cap (default 50, editable; 0 = no per-run cap) and Tidal's
+hourly cap still apply, and the household album rule ("Always whole album") applies too.
+**Pause auto** stops auto-fetching without affecting a manual queue. **Follow new Spotify
+playlists automatically** flags playlists first seen on a sync as auto-followed and
+lists them in the Auto card with an **Unfollow** button; nothing is ever unfollowed
+automatically. The Auto panel shows the last and next sync times, what auto fetched last,
+the counts of auto-queued jobs (done / queued / downloading / failed / refused) and
+anything waiting (needs review, failed, not streamable) with a link to the Needs review
+filter. `GET /api/auto` and `PUT /api/auto` expose the same state for scripts.
+
 ## Sign-in and first-run setup
 
 On first start the log prints a one-time, short-lived setup token (only while no user exists). Open the UI, enter that token and create the admin account, enrol an authenticator app (TOTP, 6 digits / 30 s), and save the recovery codes shown once. After that, sign-in is password + TOTP, with a session cookie, CSRF protection and logout on the Account tab; there is no HTTP Basic auth any more. The Account tab also changes the password and resets the authenticator or recovery codes.
