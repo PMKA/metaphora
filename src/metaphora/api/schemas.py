@@ -118,6 +118,12 @@ class DownloadRequest(BaseModel):
     retry: bool = False
 
 
+class DownloadAttemptOut(BaseModel):
+    source: str
+    status: str
+    reason: str = ""
+
+
 class DownloadOut(BaseModel):
     id: str
     source: str = "spotify"
@@ -136,6 +142,7 @@ class DownloadOut(BaseModel):
     matched_by: str | None = None
     match_score: float | None = None
     matched_label: str | None = None
+    attempts: list[DownloadAttemptOut] = []
     created_at: datetime
     updated_at: datetime
 
@@ -153,12 +160,65 @@ class TidalStatusOut(BaseModel):
     account: str | None = None
     country: str | None = None
     quality: str = "high"
+    expires_at: datetime | None = None
+    last_refreshed_at: datetime | None = None
+    refresh_available: bool = False
 
 
 class SpotifyStatusOut(BaseModel):
     enabled: bool
     healthy: bool
     paused_until: datetime | None = None
+    configured: bool = False
+    signed_in: bool = False
+    detail: str = ""
+    account: str | None = None
+    quality: str = "flac"
+
+
+class SourceQualityOut(BaseModel):
+    id: str
+    label: str
+    note: str = ""
+    available: bool | None = None
+
+
+class SourceOut(BaseModel):
+    """One download source: settings, login/health state and its formats."""
+
+    name: str
+    label: str
+    description: str = ""
+    enabled: bool
+    order: int
+    quality: str
+    qualities: list[SourceQualityOut] = []
+    quality_verified: bool = False
+    login: str = "none"
+    state: str = "unknown"
+    ready: bool = False
+    configured: bool = False
+    signed_in: bool = False
+    expired: bool = False
+    binary: bool = False
+    detail: str = ""
+    account: str | None = None
+    country: str | None = None
+    paused_until: datetime | None = None
+    hourly_cap: int | None = None
+    expires_at: datetime | None = None
+    last_refreshed_at: datetime | None = None
+    refresh_available: bool = False
+    allowed: bool = True
+
+
+class SourceLoginOut(BaseModel):
+    source: str
+    state: str
+    url: str | None = None
+    code: str | None = None
+    detail: str = ""
+    started_at: datetime | None = None
 
 
 class DownloadSettingsOut(BaseModel):
@@ -171,7 +231,9 @@ class DownloadSettingsOut(BaseModel):
     max_auto: int
     gap_seconds: float
     paused_until: datetime | None = None
+    mode: str = "fallback"
     sources: list[str] = []
+    source_list: list[SourceOut] = []
     spotify_enabled: bool = True
     tidal_enabled: bool = True
     tidal_quality: str = "high"
@@ -185,10 +247,19 @@ class DownloadSettingsIn(BaseModel):
     auto: bool | None = None
     workers: int | None = Field(default=None, ge=1, le=3)
     max_auto: int | None = Field(default=None, ge=0)
-    sources: list[Literal["tidal", "spotify"]] | None = None
+    mode: Literal["fallback", "single"] | None = None
+    sources: list[str] | None = None
+    source_enabled: dict[str, bool] | None = None
+    source_quality: dict[str, str] | None = None
     spotify_enabled: bool | None = None
     tidal_enabled: bool | None = None
     tidal_quality: Literal["high", "max"] | None = None
+
+
+class DownloadSourcesOut(BaseModel):
+    mode: str = "fallback"
+    single_source: str | None = None
+    sources: list[SourceOut] = []
 
 
 class TidalMatchOut(BaseModel):

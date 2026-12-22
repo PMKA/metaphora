@@ -106,10 +106,14 @@ class FakeApi:
         by_isrc: dict[str, list[TidalTrack]] | None = None,
         search: dict[str, list[TidalTrack]] | None = None,
         default_search: list[TidalTrack] | None = None,
+        subscription: dict[str, Any] | None = None,
+        subscription_error: Exception | None = None,
     ) -> None:
         self.isrc_map = by_isrc or {}
         self.search_map = search or {}
         self.default_search = default_search or []
+        self.subscription_data = subscription or {}
+        self.subscription_error = subscription_error
         self.calls: list[str] = []
 
     async def by_isrc(self, isrc: str) -> list[TidalTrack]:
@@ -125,6 +129,12 @@ class FakeApi:
 
     async def ping(self) -> None:
         self.calls.append("ping")
+
+    async def subscription(self) -> dict[str, Any]:
+        self.calls.append("subscription")
+        if self.subscription_error is not None:
+            raise self.subscription_error
+        return dict(self.subscription_data)
 
 
 def tidal_track(

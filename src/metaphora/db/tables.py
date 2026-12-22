@@ -168,6 +168,8 @@ class Download(Base):
     matched_by: Mapped[str | None] = mapped_column(String(16))
     match_score: Mapped[float | None] = mapped_column()
     matched_label: Mapped[str | None] = mapped_column(String(500))
+    # Per-source outcome chain for this track: [{"source", "status", "reason"}]
+    attempts: Mapped[list[Any]] = mapped_column(JSON, default=list)
 
 
 class ResolveResult(Base):

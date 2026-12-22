@@ -78,9 +78,17 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     jobById.set(id, primary ?? list[0]);
   }
   const dlEnabled = settings.data?.enabled ?? false;
-  const dlHealthy =
-    (settings.data?.tidal?.enabled && settings.data?.tidal?.healthy) ||
-    (settings.data?.spotify?.enabled && settings.data?.spotify?.healthy);
+  const dlSourceList = [...(settings.data?.source_list ?? [])].sort((a, b) => a.order - b.order);
+  const dlEnabledSources = dlSourceList.filter((s) => s.enabled);
+  const dlSingleMode = settings.data?.mode === "single";
+  const dlChain = dlEnabledSources.length
+    ? dlSingleMode
+      ? `${dlEnabledSources[0].label} only (single-source mode)`
+      : dlEnabledSources.map((s) => s.label).join(" → ")
+    : "no enabled source";
+  const dlActiveSources = dlSingleMode ? dlEnabledSources.slice(0, 1) : dlEnabledSources;
+  const dlNotReady = dlActiveSources.filter((s) => !s.ready);
+  const dlHealthy = dlActiveSources.some((s) => s.ready);
   const hasFilter = playlistFilter !== "all" || query.trim() !== "";
 
   const jobDetail = (job: DownloadJob): string =>
@@ -169,21 +177,20 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                 {dlEnabled && (
                   <>
                     {" "}
-                    Or download them — <b>Tidal FLAC first</b>
-                    {settings.data?.spotify_enabled ? ", Spotify when enabled" : ", Spotify off"}.
-                    Tracks without a confident match are left alone.
+                    Or download them — <b>{dlChain}</b>. Tracks without a confident match are left
+                    alone.
                   </>
                 )}
                 {dlEnabled && settings.data && !dlHealthy && (
                   <span className="status-failed">
                     {" "}
-                    · no download source ready
-                    {settings.data.tidal?.enabled && settings.data.tidal?.status !== "ready"
-                      ? ` (Tidal: ${settings.data.tidal.detail})`
-                      : ""}
-                    {settings.data.spotify?.enabled && !settings.data.spotify?.healthy
-                      ? " (Spotify downloader unhealthy: check the spotify-lossless binary)"
-                      : ""}
+                    ·{" "}
+                    {dlSingleMode
+                      ? `single-source mode: ${dlEnabledSources[0]?.label ?? "no source"} not ready`
+                      : "no download source ready"}
+                    {dlNotReady
+                      .map((s) => ` (${s.label}: ${s.detail || s.state})`)
+                      .join("")}
                   </span>
                 )}
               </p>

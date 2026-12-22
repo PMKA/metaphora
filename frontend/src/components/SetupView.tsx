@@ -1,15 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type Status, type TidalTest } from "../lib/api";
+import { api, type Status } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
+import { SourceSettings } from "./SourceSettings";
 
 export function SetupView({ status, onChange }: { status: Status; onChange: () => void }) {
   const { source, target } = status;
   const loopback = /^http:\/\/127\.0\.0\.1[:/]/.test(status.redirect_uri);
   const settings = useAsync(api.settings, []);
   const dlSettings = useAsync(api.downloadSettings, [], 10000);
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<TidalTest | null>(null);
-  const [dlMsg, setDlMsg] = useState<string | null>(null);
   const [spotifyId, setSpotifyId] = useState("");
   const [ndUrl, setNdUrl] = useState("");
   const [ndUser, setNdUser] = useState("");
@@ -251,155 +249,14 @@ export function SetupView({ status, onChange }: { status: Status; onChange: () =
           {msg && <p className={msg.ok ? "status-ok" : "status-failed"}>{msg.text}</p>}
 
           <hr className="rule" />
-          <h2 className="page-title">Tidal downloads</h2>
-          {(() => {
-            const dl = dlSettings.data;
-            const tidal = dl?.tidal;
-            if (!tidal)
-              return <p className="dim">{dlSettings.error ? dlSettings.error : "Checking Tidal status…"}</p>;
-            const cls =
-              tidal.status === "ready"
-                ? "status-ok"
-                : tidal.status === "disabled"
-                  ? "dim"
-                  : tidal.expired || tidal.status === "not_signed_in"
-                    ? "status-partial"
-                    : "status-failed";
-            const label =
-              tidal.status === "ready"
-                ? `Ready — signed in as user ${tidal.account ?? "?"}${tidal.country ? `, ${tidal.country}` : ""}, quality ${tidal.quality}`
-                : tidal.status === "not_signed_in"
-                  ? "Not signed in — run the tiddl login in the container"
-                  : tidal.status === "expired"
-                    ? "Session expired — run the tiddl login in the container again"
-                    : tidal.status === "missing_binary"
-                      ? "tiddl binary missing in the container"
-                      : tidal.detail;
-            const bothOff = !dl?.tidal_enabled && !dl?.spotify_enabled;
-            const nextSources = (tidalOn: boolean, spotifyOn: boolean) =>
-              [
-                ...(tidalOn ? (["tidal"] as const) : []),
-                ...(spotifyOn ? (["spotify"] as const) : []),
-              ];
-            const updateDl = async (body: Parameters<typeof api.setDownloadSettings>[0]) => {
-              setDlMsg(null);
-              try {
-                await api.setDownloadSettings(body);
-                await dlSettings.reload();
-              } catch (err) {
-                setDlMsg(err instanceof Error ? err.message : String(err));
-              }
-            };
-            return (
-              <>
-                <p>
-                  Status: <span className={cls}>{label}</span>
-                </p>
-                <div className="row">
-                  <button
-                    className="btn"
-                    disabled={testing}
-                    onClick={async () => {
-                      setTesting(true);
-                      setTestResult(null);
-                      try {
-                        setTestResult(await api.tidalTest());
-                      } catch (err) {
-                        setTestResult({
-                          ok: false,
-                          status: "error",
-                          detail: err instanceof Error ? err.message : String(err),
-                          account: null,
-                          country: null,
-                        });
-                      } finally {
-                        setTesting(false);
-                        await dlSettings.reload();
-                      }
-                    }}
-                  >
-                    {testing ? "Testing…" : "Test connection"}
-                  </button>
-                  {testResult && (
-                    <span className={testResult.ok ? "status-ok" : "status-failed"}>
-                      {testResult.detail}
-                    </span>
-                  )}
-                </div>
-                <details style={{ marginTop: 10 }}>
-                  <summary className="dim">Tidal login is done once from the container CLI</summary>
-                  <p className="dim" style={{ fontSize: "var(--f-xs)" }}>
-                    Run this in the container, open the link.tidal.com address it prints, and enter
-                    the code Tidal emails you:
-                    <br />
-                    <code>
-                      docker exec -it metaphora sh -c &apos;TIDDL_PATH=/data/tiddl tiddl auth login&apos;
-                    </code>
-                  </p>
-                </details>
-
-                <h3 className="page-title" style={{ fontSize: "var(--f-md)" }}>
-                  Download sources
-                </h3>
-                <p className="dim" style={{ fontSize: "var(--f-xs)" }}>
-                  Order is always Tidal first, then Spotify. Tidal runs one download at a time with
-                  a gap and a cap of {dl.tidal_hourly_cap} per hour.
-                </p>
-                <label className="toggle" style={{ margin: "8px 0", marginLeft: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={dl.tidal_enabled}
-                    disabled={dl.tidal_enabled && !dl.spotify_enabled}
-                    onChange={(e) =>
-                      void updateDl({
-                        tidal_enabled: e.target.checked,
-                        sources: nextSources(e.target.checked, dl.spotify_enabled),
-                      })
-                    }
-                  />{" "}
-                  Tidal (FLAC via tiddl)
-                </label>
-                <label className="toggle" style={{ margin: "8px 0", marginLeft: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={dl.spotify_enabled}
-                    disabled={dl.spotify_enabled && !dl.tidal_enabled}
-                    onChange={(e) =>
-                      void updateDl({
-                        spotify_enabled: e.target.checked,
-                        sources: nextSources(dl.tidal_enabled, e.target.checked),
-                      })
-                    }
-                  />{" "}
-                  Spotify (spotify-lossless)
-                </label>
-                {!dl.spotify_enabled && (
-                  <p className="dim" style={{ fontSize: "var(--f-xs)" }}>
-                    Spotify downloads are paused; re-enable here when wanted.
-                  </p>
-                )}
-                {bothOff && (
-                  <p className="status-partial">No source is enabled; nothing will be queued.</p>
-                )}
-                <label className="form-label" style={{ marginTop: 8 }}>
-                  Tidal quality
-                  <select
-                    className="field"
-                    value={dl.tidal_quality}
-                    onChange={(e) =>
-                      void updateDl({
-                        tidal_quality: e.target.value === "max" ? "max" : "high",
-                      })
-                    }
-                  >
-                    <option value="high">High — FLAC 16-bit/44.1 kHz (default)</option>
-                    <option value="max">Max — up to 24-bit/192 kHz (opt-in)</option>
-                  </select>
-                </label>
-                {dlMsg && <p className="status-failed">{dlMsg}</p>}
-              </>
-            );
-          })()}
+          <h2 className="page-title">Download sources</h2>
+          {dlSettings.data ? (
+            <SourceSettings dl={dlSettings.data} onChanged={() => dlSettings.reload()} />
+          ) : (
+            <p className="dim">
+              {dlSettings.error ? dlSettings.error : "Checking download sources…"}
+            </p>
+          )}
 
           <hr className="rule" />
           <p className="dim" style={{ fontSize: "var(--f-xs)" }}>

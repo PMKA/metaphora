@@ -24,6 +24,8 @@ function jobText(row: MatchRow): string {
   if (st === "skipped") return "Already in library";
   if (st === "no_flac") return "No FLAC";
   if (st === "not_found" || st === "no_match") return "No confident match";
+  if (st === "rate_limited") return "Rate limited";
+  if (st === "blocked") return "Refused (source settings)";
   return st;
 }
 
@@ -34,7 +36,14 @@ function jobClass(row: MatchRow): string {
   if (st === "done") return "ok";
   if (st === "queued" || st === "running") return "active";
   if (st === "failed") return "bad";
-  if (st === "no_flac" || st === "not_found" || st === "no_match") return "warn";
+  if (
+    st === "no_flac" ||
+    st === "not_found" ||
+    st === "no_match" ||
+    st === "rate_limited" ||
+    st === "blocked"
+  )
+    return "warn";
   return "muted";
 }
 

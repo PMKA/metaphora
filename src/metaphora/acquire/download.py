@@ -20,10 +20,17 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import func, select
 
 from metaphora.acquire.resolve_store import record_from_outcome, upsert_record
+from metaphora.acquire.sources import (
+    PROVIDERS,
+    SOURCE_LABELS,
+    declared_qualities,
+    spec_for,
+)
 from metaphora.acquire.tidal import (
     TIDAL_QUALITIES,
     TidalError,
@@ -39,7 +46,7 @@ log = logging.getLogger(__name__)
 
 QUALITIES = ("best", "flac", "ogg320", "ogg160", "aac")
 BIN_NAME = "spotify-lossless"
-PROVIDERS = ("tidal", "spotify")
+SOURCE_MODES = ("fallback", "single")
 
 _BITRATE_RE = re.compile(r"(\d+)\s*bit/s", re.IGNORECASE)
 
@@ -87,7 +94,7 @@ def default_bin_path(module_file: Path | None = None, prefix: Path | None = None
 
 DEFAULT_BIN = default_bin_path()
 
-REFUSED_STATUSES = frozenset({"no_flac", "not_found", "no_match"})
+REFUSED_STATUSES = frozenset({"no_flac", "not_found", "no_match", "rate_limited", "blocked"})
 LibraryCheck = Callable[[Track], Awaitable[bool]]
 
 
@@ -146,90 +153,230 @@ class Downloader:
 
     # -- provider settings ------------------------------------------------------
 
+    @staticmethod
+    def _enabled_key(source: str) -> str:
+        return f"{source}_enabled"
+
+    @staticmethod
+    def _quality_key(source: str) -> str:
+        if source == "tidal":
+            return "tidal_quality"
+        if source == "spotify":
+            return "quality"
+        return f"{source}_quality"
+
+    async def source_mode(self) -> str:
+        from metaphora.db.engine import DbKeyValueStore
+
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get("mode")
+        if stored in SOURCE_MODES:
+            return stored
+        return self.settings.download_source_mode
+
+    async def set_source_mode(self, mode: str) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        if mode not in SOURCE_MODES:
+            raise ValueError("Source mode must be 'fallback' or 'single'")
+        await DbKeyValueStore(self.db, prefix="dl:").set("mode", mode)
+
     async def source_order(self) -> list[str]:
+        """Every known source in priority order (DB overrides env)."""
         from metaphora.db.engine import DbKeyValueStore
 
         store = DbKeyValueStore(self.db, prefix="dl:")
         stored = await store.get("sources")
-        if stored is not None:
-            order: list[str] = []
-            for raw in stored.split(","):
-                name = raw.strip().lower()
+        raw = stored.split(",") if stored is not None else self.settings.download_source_order
+        order: list[str] = []
+        for item in raw:
+            name = item.strip().lower()
+            if name in PROVIDERS and name not in order:
+                order.append(name)
+        if not order:
+            for name in self.settings.download_source_order or list(PROVIDERS):
                 if name in PROVIDERS and name not in order:
                     order.append(name)
-            if order:
-                return order
-        configured = self.settings.download_source_order
-        return configured or ["tidal", "spotify"]
+        for name in PROVIDERS:
+            if name not in order:
+                order.append(name)
+        return order
 
     async def set_source_order(self, sources: list[str]) -> None:
         from metaphora.db.engine import DbKeyValueStore
 
         clean: list[str] = []
-        for name in sources:
-            name = name.strip().lower()
+        for item in sources:
+            name = item.strip().lower()
             if name in PROVIDERS and name not in clean:
                 clean.append(name)
+            elif name and name not in PROVIDERS:
+                raise ValueError(f"Unknown download source: {item}")
         if not clean:
             raise ValueError("Pick at least one download source")
+        for name in PROVIDERS:
+            if name not in clean:
+                clean.append(name)
         await DbKeyValueStore(self.db, prefix="dl:").set("sources", ",".join(clean))
 
-    async def tidal_enabled(self) -> bool:
+    async def source_enabled(self, source: str) -> bool:
         from metaphora.db.engine import DbKeyValueStore
 
-        stored = await DbKeyValueStore(self.db, prefix="dl:").get("tidal_enabled")
-        if stored is None:
-            return self.settings.tidal_enabled
-        return stored == "1"
+        source = source.strip().lower()
+        if source not in PROVIDERS:
+            return False
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get(self._enabled_key(source))
+        if stored is not None:
+            return stored == "1"
+        defaults = {
+            "tidal": self.settings.tidal_enabled,
+            "spotify": self.settings.spotify_download_enabled,
+        }
+        return defaults.get(source, False)
+
+    async def set_source_enabled(self, source: str, on: bool) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        source = source.strip().lower()
+        if source not in PROVIDERS:
+            raise ValueError("Unknown download source")
+        await DbKeyValueStore(self.db, prefix="dl:").set(
+            self._enabled_key(source), "1" if on else "0"
+        )
+
+    async def tidal_enabled(self) -> bool:
+        return await self.source_enabled("tidal")
 
     async def set_tidal_enabled(self, on: bool) -> None:
-        from metaphora.db.engine import DbKeyValueStore
-
-        await DbKeyValueStore(self.db, prefix="dl:").set("tidal_enabled", "1" if on else "0")
+        await self.set_source_enabled("tidal", on)
 
     async def spotify_enabled(self) -> bool:
-        from metaphora.db.engine import DbKeyValueStore
-
-        stored = await DbKeyValueStore(self.db, prefix="dl:").get("spotify_enabled")
-        if stored is None:
-            return self.settings.spotify_download_enabled
-        return stored == "1"
+        return await self.source_enabled("spotify")
 
     async def set_spotify_enabled(self, on: bool) -> None:
+        await self.set_source_enabled("spotify", on)
+
+    async def source_quality(self, source: str) -> str:
         from metaphora.db.engine import DbKeyValueStore
 
-        await DbKeyValueStore(self.db, prefix="dl:").set("spotify_enabled", "1" if on else "0")
+        source = source.strip().lower()
+        spec = spec_for(source)
+        if spec is None:
+            return ""
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get(self._quality_key(source))
+        if source == "tidal":
+            return stored if stored in TIDAL_QUALITIES else self.settings.tidal_quality
+        if source == "spotify":
+            return stored if stored in QUALITIES else self.settings.download_quality
+        return stored or spec.default_quality
+
+    async def set_source_quality(self, source: str, quality: str) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        source = source.strip().lower()
+        if source not in PROVIDERS:
+            raise ValueError("Unknown download source")
+        allowed: tuple[str, ...] = TIDAL_QUALITIES if source == "tidal" else QUALITIES
+        if source == "spotify":
+            allowed = QUALITIES
+        elif source != "tidal":
+            allowed = tuple(option.id for option in declared_qualities(source))
+        if quality not in allowed:
+            raise ValueError(f"Unsupported {source} quality: {quality}")
+        await DbKeyValueStore(self.db, prefix="dl:").set(self._quality_key(source), quality)
 
     async def tidal_quality(self) -> str:
-        from metaphora.db.engine import DbKeyValueStore
-
-        stored = await DbKeyValueStore(self.db, prefix="dl:").get("tidal_quality")
-        return stored if stored in TIDAL_QUALITIES else self.settings.tidal_quality
+        return await self.source_quality("tidal")
 
     async def set_tidal_quality(self, quality: str) -> None:
-        from metaphora.db.engine import DbKeyValueStore
-
         if quality not in TIDAL_QUALITIES:
             raise ValueError("Tidal quality must be high or max")
-        await DbKeyValueStore(self.db, prefix="dl:").set("tidal_quality", quality)
+        await self.set_source_quality("tidal", quality)
+
+    async def _job_quality(self, source: str, explicit: str | None = None) -> str:
+        if explicit:
+            if source == "tidal" and explicit in TIDAL_QUALITIES:
+                return explicit
+            if source == "spotify" and explicit in QUALITIES:
+                return explicit
+            if source not in ("tidal", "spotify") and explicit in {
+                option.id for option in declared_qualities(source)
+            }:
+                return explicit
+        return await self.source_quality(source)
+
+    async def enabled_sources(self) -> list[str]:
+        return [s for s in await self.source_order() if await self.source_enabled(s)]
+
+    async def single_source(self) -> str | None:
+        """The one source allowed in single-source mode (first enabled in order)."""
+        enabled = await self.enabled_sources()
+        return enabled[0] if enabled else None
+
+    async def _source_usable(self, source: str) -> bool:
+        if source == "tidal":
+            return (
+                self.tidal is not None
+                and self.tidal.configured()
+                and await self.paused_until("tidal") is None
+            )
+        if source == "spotify":
+            return await self.paused_until("spotify") is None
+        return False
 
     async def eligible_sources(self) -> list[str]:
         """Providers that may be used right now, in configured order."""
+        mode = await self.source_mode()
+        order = await self.enabled_sources()
+        if mode == "single":
+            order = order[:1]
         out: list[str] = []
-        for source in await self.source_order():
-            if source == "tidal":
-                if (
-                    await self.tidal_enabled()
-                    and self.tidal is not None
-                    and self.tidal.configured()
-                    and await self.paused_until("tidal") is None
-                ):
-                    out.append(source)
-            elif source == "spotify" and (
-                await self.spotify_enabled() and await self.paused_until("spotify") is None
-            ):
+        for source in order:
+            if await self._source_usable(source):
                 out.append(source)
         return out
+
+    async def _single_mode_note(self, source: str) -> str:
+        if await self.source_mode() != "single":
+            return ""
+        others = [SOURCE_LABELS.get(s, s) for s in PROVIDERS if s != source]
+        label = SOURCE_LABELS.get(source, source)
+        if not others:
+            return f" (single-source mode: only {label} allowed)"
+        return f" (single-source mode: only {label} allowed; {', '.join(others)} not tried)"
+
+    async def _record_attempt_in_session(
+        self,
+        session: Any,
+        track_id: str,
+        source: str,
+        status: str,
+        reason: str = "",
+    ) -> None:
+        """Append this source's outcome to the track's attempt chain on every row."""
+        rows = (await session.scalars(select(Download).where(Download.source_id == track_id))).all()
+        if not rows:
+            return
+        base: list[dict[str, Any]] = []
+        for row in rows:
+            existing = row.attempts if isinstance(row.attempts, list) else []
+            if len(existing) > len(base):
+                base = [dict(entry) for entry in existing if isinstance(entry, dict)]
+        entry: dict[str, Any] = {
+            "source": source,
+            "status": "ok" if status == "done" else status,
+            "reason": (reason or "")[:300],
+        }
+        if (
+            base
+            and base[-1].get("source") == entry["source"]
+            and base[-1].get("status") == entry["status"]
+            and base[-1].get("reason") == entry["reason"]
+        ):
+            chain = base
+        else:
+            chain = [*base, entry]
+        for row in rows:
+            row.attempts = [dict(item) for item in chain]
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -276,9 +423,8 @@ class Downloader:
         """Queue tracks for download. Returns how many tracks were newly queued."""
         qualities = QUALITIES + TIDAL_QUALITIES
         explicit = quality if quality in qualities else None
-        spotify_quality = explicit if explicit in QUALITIES else await self.current_quality()
-        tidal_quality = explicit if explicit in TIDAL_QUALITIES else await self.tidal_quality()
         eligible = await self.eligible_sources()
+        chosen_quality = {source: await self._job_quality(source, explicit) for source in PROVIDERS}
         added = 0
         async with self.db.session() as s:
             rows = (
@@ -312,7 +458,10 @@ class Downloader:
                         candidate.source in PROVIDERS
                     ):
                         await self._reset_row(
-                            candidate, t, candidate.source, spotify_quality, tidal_quality
+                            candidate,
+                            t,
+                            candidate.source,
+                            chosen_quality.get(candidate.source, ""),
                         )
                         added += 1
                         continue
@@ -325,17 +474,18 @@ class Downloader:
                 by_source = {r.source: r for r in existing}
                 for source in eligible:
                     row = by_source.get(source)
-                    if row is not None and row.status in ("not_found", "no_match"):
-                        continue  # provider had no match: try the next enabled one
-                    if row is not None and row.status == "no_flac":
-                        if source == "spotify" and spotify_quality != "flac":
+                    if row is not None and row.status in REFUSED_STATUSES:
+                        if (
+                            row.status == "no_flac"
+                            and source == "spotify"
+                            and chosen_quality.get("spotify", "flac") != "flac"
+                        ):
                             pass  # an explicit non-FLAC quality can still retry Spotify
                         else:
                             continue
                     if row is not None:
-                        await self._reset_row(row, t, source, spotify_quality, tidal_quality)
+                        await self._reset_row(row, t, source, chosen_quality.get(source, ""))
                     else:
-                        q = tidal_quality if source == "tidal" else spotify_quality
                         s.add(
                             Download(
                                 source_id=t.source_id,
@@ -343,7 +493,7 @@ class Downloader:
                                 url=t.url,
                                 title=t.title,
                                 artists=list(t.artists or []),
-                                quality=q,
+                                quality=chosen_quality.get(source, ""),
                             )
                         )
                     added += 1
@@ -357,11 +507,10 @@ class Downloader:
         row: Download,
         track: Track,
         source: str,
-        spotify_quality: str,
-        tidal_quality: str,
+        quality: str,
     ) -> None:
         row.status, row.error = "queued", ""
-        row.quality = tidal_quality if source == "tidal" else spotify_quality
+        row.quality = quality
         row.updated_at = utcnow()
         row.started_at = None
         row.bytes_done = row.bytes_total_est = row.bitrate = None
@@ -390,18 +539,26 @@ class Downloader:
         return await self.enqueue(list(rows), limit=cap if cap > 0 else None)
 
     async def enqueue_fallback(self, track_id: str, after_source: str) -> bool:
-        """After a provider refuses, queue the next enabled provider for the track."""
+        """After a provider refuses, queue the next enabled provider for the track.
+
+        At most one attempt per source per track: an existing row for the next
+        source is never reset here (only a person's explicit retry does that).
+        In single-source mode no other source is ever queued.
+        """
+        if await self.source_mode() == "single":
+            return False
         order = await self.source_order()
         eligible = await self.eligible_sources()
         if after_source not in order:
             return False
-        later = order[order.index(after_source) + 1 :]
-        candidates = [s for s in later if s in eligible]
+        index = order.index(after_source)
+        # Try the next enabled source in the chain; if a legacy row started
+        # mid-chain, fall back to the remaining untried sources too.
+        ordered = order[index + 1 :] + order[:index]
+        candidates = [s for s in ordered if s in eligible]
         if not candidates:
             return False
-        source = candidates[0]
-        spotify_quality = await self.current_quality()
-        tidal_quality = await self.tidal_quality()
+        candidate_quality = {s: await self._job_quality(s) for s in candidates}
         created = False
         async with self.db.session() as s:
             track = await s.get(Track, track_id)
@@ -412,23 +569,28 @@ class Downloader:
             )
             if any(r.status in ("queued", "running", "done") for r in existing):
                 return False
-            current = next((r for r in existing if r.source == source), None)
-            quality = tidal_quality if source == "tidal" else spotify_quality
-            if current is None:
-                s.add(
-                    Download(
-                        source_id=track.source_id,
-                        source=source,
-                        url=track.url or "",
-                        title=track.title,
-                        artists=list(track.artists or []),
-                        quality=quality,
-                    )
+            tried = {r.source for r in existing}
+            source = next((s for s in candidates if s not in tried), None)
+            if source is None:
+                return False  # one attempt per source per track, all tried
+            quality = candidate_quality[source]
+            chain: list[Any] = []
+            for r in existing:
+                att = r.attempts if isinstance(r.attempts, list) else []
+                if len(att) > len(chain):
+                    chain = [dict(e) for e in att if isinstance(e, dict)]
+            s.add(
+                Download(
+                    source_id=track.source_id,
+                    source=source,
+                    url=track.url or "",
+                    title=track.title,
+                    artists=list(track.artists or []),
+                    quality=quality,
+                    attempts=chain,
                 )
-                created = True
-            elif current.status == "failed":
-                await self._reset_row(current, track, source, spotify_quality, tidal_quality)
-                created = True
+            )
+            created = True
         if created:
             self.wake()
         return created
@@ -620,8 +782,8 @@ class Downloader:
     async def _next_job(self) -> Download | None:
         async with self._claim_lock:
             eligible = await self.eligible_sources()
-            if not eligible:
-                return None
+            mode = await self.source_mode()
+            single = await self.single_source() if mode == "single" else None
             async with self.db.session() as s:
                 rows = list(
                     (
@@ -635,6 +797,18 @@ class Downloader:
                 now = utcnow()
                 for row in rows:
                     source = row.source or "spotify"
+                    if mode == "single" and source != single:
+                        label = SOURCE_LABELS.get(single or "", single or "no source")
+                        reason = (
+                            f"Refused: single-source mode allows only {label}"
+                            f" ({SOURCE_LABELS.get(source, source)} is blocked)"
+                        )
+                        row.status, row.error, row.updated_at = "blocked", reason, now
+                        row.started_at = None
+                        await self._record_attempt_in_session(
+                            s, row.source_id, source, "blocked", reason
+                        )
+                        continue
                     if source not in eligible:
                         continue
                     if source == "tidal":
@@ -685,7 +859,7 @@ class Downloader:
                 env=self._env(),
             )
         except OSError as exc:
-            await self._finish(job, "failed", error=f"{exc.__class__.__name__}: {exc}")
+            await self._finish_and_fallback(job, "failed", f"{exc.__class__.__name__}: {exc}")
             return
         stdout = proc.stdout
         assert stdout is not None
@@ -733,8 +907,8 @@ class Downloader:
             await asyncio.gather(reader, poller, return_exceptions=True)
 
         if timed_out:
-            await self._finish(
-                job, "failed", error=f"timed out after {self.settings.download_timeout}s"
+            await self._finish_and_fallback(
+                job, "failed", f"timed out after {self.settings.download_timeout}s"
             )
             return
         if proc.returncode != 0:
@@ -742,26 +916,29 @@ class Downloader:
             if is_no_flac_error(job.quality, detail) or (
                 job.quality == "flac" and any(is_no_flac_error(job.quality, line) for line in lines)
             ):
-                await self._finish(
+                await self._finish_and_fallback(
                     job,
                     "no_flac",
-                    error="No FLAC on Spotify (only lower quality is offered)",
+                    "No FLAC on Spotify (only lower quality is offered)",
                 )
-                await self.enqueue_fallback(job.source_id, "spotify")
                 return
             if any(is_rate_limit_error(line) for line in [detail, *lines]):
                 until = await self._pause("spotify")
                 log.warning(
-                    "Spotify is throttling downloads; pausing the queue until %s",
+                    "Spotify is throttling downloads; pausing Spotify until %s",
                     until.astimezone().strftime("%H:%M"),
                 )
-                await self._requeue(job, "Paused: Spotify is throttling downloads; will retry.")
+                await self._finish_and_fallback(
+                    job,
+                    "rate_limited",
+                    "Spotify is rate limiting downloads — paused; trying the next source",
+                )
                 return
-            await self._finish(job, "failed", error=detail)
+            await self._finish_and_fallback(job, "failed", detail)
             return
         newest = self._find_output(job)
         if newest is None:
-            await self._finish(job, "failed", error="binary finished but produced no file")
+            await self._finish_and_fallback(job, "failed", "binary finished but produced no file")
             return
         size = newest.stat().st_size
         await self._finish(job, "done", file_name=newest.name, bytes_done=size)
@@ -794,7 +971,11 @@ class Downloader:
                 until.astimezone().strftime("%H:%M"),
                 exc,
             )
-            await self._requeue(job, "Paused: Tidal is rate limiting downloads; will retry.")
+            await self._finish_and_fallback(
+                job,
+                "rate_limited",
+                "Tidal is rate limiting requests — paused; trying the next source",
+            )
             return
         except TidalUnauthorized as exc:
             until = await self._pause("tidal")
@@ -804,11 +985,11 @@ class Downloader:
                 exc,
             )
             await self._requeue(
-                job, "Paused: Tidal session needs attention — run tiddl auth login."
+                job, "Paused: Tidal session needs attention — sign in to Tidal in Setup."
             )
             return
         except TidalError as exc:
-            await self._finish(job, "failed", error=str(exc)[:500])
+            await self._finish_and_fallback(job, "failed", str(exc)[:500])
             return
 
         record = record_from_outcome(track.source_id, outcome)
@@ -819,12 +1000,11 @@ class Downloader:
             await self._finish(job, "skipped", error=outcome.reason or "Already in the library")
             return
         if outcome.status in ("not_found", "no_match"):
-            await self._finish(job, outcome.status, error=f"Tidal: {outcome.reason}"[:500])
-            await self.enqueue_fallback(job.source_id, "tidal")
+            await self._finish_and_fallback(job, outcome.status, f"Tidal: {outcome.reason}")
             return
         match = outcome.match
         if match is None:
-            await self._finish(job, "failed", error="Tidal resolved without a track")
+            await self._finish_and_fallback(job, "failed", "Tidal resolved without a track")
             return
 
         duplicate = await self._other_tidal_row(job, match.provider_id)
@@ -853,13 +1033,15 @@ class Downloader:
             result = await tidal.download(track, match, quality, staging, on_progress)
         except Exception as exc:
             shutil.rmtree(staging, ignore_errors=True)
-            await self._finish(job, "failed", error=f"{exc.__class__.__name__}: {exc}")
+            await self._finish_and_fallback(job, "failed", f"{exc.__class__.__name__}: {exc}")
             return
         if result.status == "done" and result.path is not None:
             dest = self._move_to_inbox(result.path)
             shutil.rmtree(staging, ignore_errors=True)
             if dest is None:
-                await self._finish(job, "failed", error="could not move the file into the inbox")
+                await self._finish_and_fallback(
+                    job, "failed", "could not move the file into the inbox"
+                )
                 return
             note = f"ISRC {result.got_isrc or 'none'}"
             if result.expected_isrc:
@@ -869,16 +1051,15 @@ class Downloader:
             return
         shutil.rmtree(staging, ignore_errors=True)
         if result.status == "no_flac":
-            await self._finish(job, "no_flac", error="No FLAC on Tidal (only AAC is offered)")
-            await self.enqueue_fallback(job.source_id, "tidal")
+            await self._finish_and_fallback(
+                job, "no_flac", "No FLAC on Tidal (only AAC is offered)"
+            )
             return
         if result.status == "not_found":
-            await self._finish(job, "not_found", error=f"Tidal: {result.reason}"[:500])
-            await self.enqueue_fallback(job.source_id, "tidal")
+            await self._finish_and_fallback(job, "not_found", f"Tidal: {result.reason}")
             return
         if result.status == "no_match":
-            await self._finish(job, "no_match", error=f"Tidal: {result.reason}"[:500])
-            await self.enqueue_fallback(job.source_id, "tidal")
+            await self._finish_and_fallback(job, "no_match", f"Tidal: {result.reason}")
             return
         if result.status == "rate_limited":
             until = await self._pause("tidal")
@@ -887,7 +1068,11 @@ class Downloader:
                 until.astimezone().strftime("%H:%M"),
                 result.reason,
             )
-            await self._requeue(job, "Paused: Tidal is rate limiting downloads; will retry.")
+            await self._finish_and_fallback(
+                job,
+                "rate_limited",
+                "Tidal is rate limiting downloads — paused; trying the next source",
+            )
             return
         if result.status == "auth_error":
             until = await self._pause("tidal")
@@ -897,10 +1082,10 @@ class Downloader:
                 result.reason,
             )
             await self._requeue(
-                job, "Paused: Tidal session needs attention — run tiddl auth login."
+                job, "Paused: Tidal session needs attention — sign in to Tidal in Setup."
             )
             return
-        await self._finish(job, "failed", error=(result.reason or "Tidal download failed")[:500])
+        await self._finish_and_fallback(job, "failed", result.reason or "Tidal download failed")
 
     def _staging_dir(self, job: Download) -> Path:
         assert self.settings.inbox_dir is not None
@@ -1008,6 +1193,11 @@ class Downloader:
         self._claimed_files.add(picked.name)
         return picked
 
+    async def _finish_and_fallback(self, job: Download, status: str, error: str = "") -> None:
+        """Settle this source's row, then try the next enabled source (once each)."""
+        await self._finish(job, status, error=error[:500])
+        await self.enqueue_fallback(job.source_id, job.source or "spotify")
+
     async def _requeue(self, job: Download, note: str) -> None:
         async with self.db.session() as s:
             row = await s.get(Download, (job.source_id, job.source))
@@ -1026,6 +1216,12 @@ class Downloader:
         *,
         bytes_done: int | None = None,
     ) -> None:
+        if status not in ("queued", "running", "done", "skipped") and not error.startswith(
+            "Paused:"
+        ):
+            note = await self._single_mode_note(job.source or "spotify")
+            if note and note not in error:
+                error = f"{error[: max(0, 500 - len(note))]}{note}".strip()
         async with self.db.session() as s:
             row = await s.get(Download, (job.source_id, job.source))
             if row is None:
@@ -1037,6 +1233,9 @@ class Downloader:
                 if row.bytes_total_est is None:
                     row.bytes_total_est = bytes_done
             row.updated_at = utcnow()
+            await self._record_attempt_in_session(
+                s, job.source_id, job.source or "spotify", status, error
+            )
         if status == "done":
             from metaphora.db.engine import DbKeyValueStore
 

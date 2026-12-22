@@ -26,6 +26,7 @@ import shutil
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,6 +34,7 @@ import httpx
 import mutagen
 from mutagen.flac import FLAC, Picture
 
+from metaphora.acquire.sources import QualityOption, declared_qualities
 from metaphora.acquire.tags import read_tags, write_full_tags
 from metaphora.config import Settings
 from metaphora.core.matching import (
@@ -203,6 +205,13 @@ class TidalAuth:
         self._reload_if_changed()
         return self._cached
 
+    def last_refreshed_at(self) -> datetime | None:
+        """mtime of auth.json: when the session was last written/refreshed."""
+        try:
+            return datetime.fromtimestamp(self.path.stat().st_mtime, tz=UTC)
+        except OSError:
+            return None
+
     def state(self) -> TidalAuthState:
         session = self.session()
         if session is None:
@@ -352,6 +361,7 @@ class TidalApi:
         self._proxy = proxy
         self._refresh_timeout = refresh_timeout
         self._refreshing: asyncio.Lock = asyncio.Lock()
+        self._refresh_failed_at: float | None = None
 
     # -- token / refresh ------------------------------------------------------
 
@@ -360,7 +370,14 @@ class TidalApi:
         async with self._refreshing:
             state = self.auth.state()
             if state.status == "signed_in" and not force:
+                self._refresh_failed_at = None
                 return True
+            if (
+                self._refresh_failed_at is not None
+                and not force
+                and time.monotonic() - self._refresh_failed_at < 60.0
+            ):
+                return False
             if state.session is None or not state.session.has_refresh:
                 return False
             binary = self._bin_path() if self._bin_path else None
@@ -385,12 +402,16 @@ class TidalApi:
                     proc.kill()
                     await proc.wait()
                     log.warning("tiddl auth refresh failed (exit %s)", proc.returncode)
+                    self._refresh_failed_at = time.monotonic()
                     return False
             except OSError as exc:
                 log.warning("Could not run tiddl auth refresh: %s", exc)
+                self._refresh_failed_at = time.monotonic()
                 return False
             self.auth._stamp = None  # force a reload of the rewritten auth.json
-            return self.auth.state().status == "signed_in"
+            ok = self.auth.state().status == "signed_in"
+            self._refresh_failed_at = None if ok else time.monotonic()
+            return ok
 
     async def _token_and_country(self) -> tuple[str, str]:
         state = self.auth.state()
@@ -482,6 +503,16 @@ class TidalApi:
     async def ping(self) -> None:
         """A cheap authenticated call used by the Setup 'Test connection' button."""
         await self.search("a", limit=1)
+
+    async def subscription(self) -> dict[str, Any]:
+        """Account plan / highest quality (best effort, used by the format menu)."""
+        _, country = await self._token_and_country()
+        session = self.auth.session()
+        if session is None:
+            return {}
+        return await self._get_json(
+            f"{API_V1}/users/{session.user_id}/subscription", {"countryCode": country}
+        )
 
 
 # -- resolution ----------------------------------------------------------------
@@ -739,10 +770,174 @@ class TidalStatus:
     account: str | None = None
     country: str | None = None
     detail: str = ""
+    expires_at: datetime | None = None
+    last_refreshed_at: datetime | None = None
+    refresh_available: bool = False
 
     @property
     def healthy(self) -> bool:
         return self.status == "ready"
+
+
+@dataclass(frozen=True, slots=True)
+class TidalLoginState:
+    """State of an in-app Tidal device-code login (never holds a token)."""
+
+    state: Literal["idle", "pending", "done", "failed", "cancelled", "expired"]
+    url: str | None = None
+    code: str | None = None
+    detail: str = ""
+    started_at: datetime | None = None
+
+
+class TidalDeviceLogin:
+    """Runs ``tiddl auth login`` and exposes only the link.tidal.com URL/code.
+
+    The token is written by tiddl into ``$TIDDL_PATH/auth.json``; nothing here
+    reads or exposes it. Only one login process runs at a time.
+    """
+
+    TIMEOUT_S = 600.0
+    _URL_RE = re.compile(r"https?://link\.tidal\.com/([A-Za-z0-9_-]+)")
+
+    def __init__(self, auth: TidalAuth, tiddl_dir: Path, proxy: str | None = None) -> None:
+        self.auth = auth
+        self.tiddl_dir = tiddl_dir
+        self.proxy = proxy
+        self._state = TidalLoginState("idle")
+        self._task: asyncio.Task[None] | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._lock = asyncio.Lock()
+
+    def state(self) -> TidalLoginState:
+        return self._state
+
+    async def start(self, binary: Path) -> TidalLoginState:
+        async with self._lock:
+            if self._task is not None and not self._task.done():
+                return self._state
+            self._state = TidalLoginState(
+                "pending",
+                detail="Starting Tidal sign-in…",
+                started_at=datetime.now(UTC),
+            )
+            self._task = asyncio.create_task(self._run(binary), name="tidal-login")
+        # Give the CLI a moment to print the link so the first response has it.
+        for _ in range(40):
+            if self._state.url is not None or self._state.state != "pending":
+                break
+            await asyncio.sleep(0.05)
+        return self._state
+
+    async def cancel(self) -> TidalLoginState:
+        async with self._lock:
+            proc = self._proc
+            task = self._task
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if self._state.state == "pending":
+            self._state = TidalLoginState(
+                "cancelled", detail="Tidal sign-in cancelled", started_at=self._state.started_at
+            )
+        return self._state
+
+    async def close(self) -> None:
+        await self.cancel()
+
+    async def _run(self, binary: Path) -> None:
+        env = dict(os.environ)
+        env["TIDDL_PATH"] = str(self.tiddl_dir)
+        env.update(_proxy_env(self.proxy))
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(binary),
+                "auth",
+                "login",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+            )
+        except OSError as exc:
+            self._state = TidalLoginState(
+                "failed",
+                detail=f"Could not start tiddl auth login: {exc.__class__.__name__}",
+                started_at=self._state.started_at,
+            )
+            return
+        self._proc = proc
+        stdout = proc.stdout
+        assert stdout is not None
+
+        async def read_output() -> None:
+            while True:
+                raw = await stdout.readline()
+                if not raw:
+                    return
+                if self._state.url is None:
+                    match = self._URL_RE.search(raw.decode(errors="replace"))
+                    if match:
+                        self._state = TidalLoginState(
+                            "pending",
+                            url=match.group(0),
+                            code=match.group(1),
+                            detail="Open the link and finish signing in on Tidal",
+                            started_at=self._state.started_at,
+                        )
+
+        reader = asyncio.create_task(read_output())
+        timed_out = False
+        try:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=self.TIMEOUT_S)
+            except TimeoutError:
+                timed_out = True
+                proc.kill()
+                await proc.wait()
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+            raise
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+            self._proc = None
+
+        if timed_out:
+            self._state = TidalLoginState(
+                "expired",
+                url=self._state.url,
+                code=self._state.code,
+                detail="Tidal sign-in timed out — start again",
+                started_at=self._state.started_at,
+            )
+            return
+        self.auth._stamp = None
+        if self.auth.state().status == "signed_in":
+            self._state = TidalLoginState(
+                "done", detail="Signed in to Tidal", started_at=self._state.started_at
+            )
+        elif proc.returncode == 0:
+            self._state = TidalLoginState(
+                "failed",
+                detail="tiddl finished but no Tidal session was written",
+                started_at=self._state.started_at,
+            )
+        else:
+            self._state = TidalLoginState(
+                "failed",
+                detail=f"Tidal sign-in failed (tiddl exit {proc.returncode})",
+                started_at=self._state.started_at,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -801,8 +996,11 @@ class TidalFetcher:
         self.resolver = resolver or TidalResolver(
             self.api, MatcherConfig(fuzzy_min_score=settings.fuzzy_min_score)
         )
+        self.login = TidalDeviceLogin(self.auth, self.dir, settings.download_proxy)
+        self._qualities_cache: tuple[float, list[QualityOption]] | None = None
 
     async def close(self) -> None:
+        await self.login.close()
         if self._owns_http:
             await self.http.aclose()
 
@@ -818,9 +1016,13 @@ class TidalFetcher:
     def configured(self) -> bool:
         return self.binary_path() is not None and self.auth.session() is not None
 
-    async def status(self) -> TidalStatus:
-        binary = self.binary_path()
-        state = self.auth.state()
+    def _status_from_state(
+        self,
+        state: TidalAuthState,
+        binary: Path | None,
+        *,
+        detail: str | None = None,
+    ) -> TidalStatus:
         session = state.session
         account = session.user_id if session else None
         country = None
@@ -828,6 +1030,13 @@ class TidalFetcher:
             country = session.country_code
         if self.settings.tidal_country:
             country = self.settings.tidal_country.upper()
+        expires_at = (
+            datetime.fromtimestamp(session.expires_at, tz=UTC)
+            if session is not None and session.expires_at
+            else None
+        )
+        last_refreshed = self.auth.last_refreshed_at()
+        refresh_available = bool(session is not None and session.has_refresh)
         if binary is None:
             return TidalStatus(
                 "missing_binary",
@@ -838,6 +1047,9 @@ class TidalFetcher:
                 account,
                 country,
                 "tiddl binary not found in the container",
+                expires_at,
+                last_refreshed,
+                refresh_available,
             )
         if state.status == "not_signed_in":
             return TidalStatus(
@@ -848,7 +1060,10 @@ class TidalFetcher:
                 True,
                 None,
                 country,
-                "Not signed in — run the tiddl login in the container",
+                "Not signed in — use Sign in to Tidal in Setup",
+                None,
+                last_refreshed,
+                False,
             )
         if state.status == "expired":
             return TidalStatus(
@@ -859,7 +1074,10 @@ class TidalFetcher:
                 True,
                 account,
                 country,
-                "Session expired — run tiddl auth login in the container",
+                detail or "Session expired and could not be refreshed — sign in to Tidal again",
+                expires_at,
+                last_refreshed,
+                refresh_available,
             )
         return TidalStatus(
             "ready",
@@ -869,8 +1087,94 @@ class TidalFetcher:
             True,
             account,
             country,
-            f"Signed in as user {account}" + (f", {country}" if country else ""),
+            detail or f"Signed in as user {account}" + (f", {country}" if country else ""),
+            expires_at,
+            last_refreshed,
+            refresh_available,
         )
+
+    async def status(self) -> TidalStatus:
+        binary = self.binary_path()
+        state = self.auth.state()
+        if (
+            binary is not None
+            and state.status == "expired"
+            and state.session is not None
+            and state.session.has_refresh
+        ):
+            # Access tokens last a few hours; refresh before calling it expired.
+            refreshed = await self.api.refresh_if_needed()
+            state = self.auth.state()
+            if not refreshed and state.status == "expired":
+                return self._status_from_state(
+                    state,
+                    binary,
+                    detail="Session expired and refresh failed — sign in to Tidal again",
+                )
+        return self._status_from_state(state, binary)
+
+    async def qualities(self) -> list[QualityOption]:
+        """Formats this account can fetch; declared list is the fallback.
+
+        Best effort: asks Tidal for the account's subscription and marks the
+        hi-res option unavailable unless the plan includes HiFi Plus / HI_RES.
+        """
+        declared = declared_qualities("tidal")
+        if self.binary_path() is None or self.auth.session() is None:
+            return declared
+        now = time.monotonic()
+        if self._qualities_cache is not None and now - self._qualities_cache[0] < 300.0:
+            return list(self._qualities_cache[1])
+        try:
+            data = await self.api.subscription()
+        except Exception:
+            return declared
+        highest = str(data.get("highestSoundQuality") or "").upper()
+        status = str(data.get("status") or "").upper()
+        premium = bool(data.get("premiumAccess"))
+        if not highest and not status:
+            return declared
+        active = status == "ACTIVE" or premium
+        hi_res = any(key in highest for key in ("HI_RES", "HI_RES_LOSSLESS", "MASTER"))
+        lossless = hi_res or "LOSSLESS" in highest
+        out: list[QualityOption] = []
+        for option in declared:
+            if option.id == "high":
+                out.append(
+                    QualityOption(
+                        option.id,
+                        option.label,
+                        option.note,
+                        available=lossless if active else None,
+                    )
+                )
+            elif option.id == "max":
+                out.append(
+                    QualityOption(
+                        option.id,
+                        option.label,
+                        option.note + ("" if hi_res else " (account plan does not include it)")
+                        if active
+                        else option.note,
+                        available=hi_res if active else False,
+                    )
+                )
+            else:
+                out.append(option)
+        self._qualities_cache = (now, list(out))
+        return out
+
+    async def start_login(self) -> TidalLoginState:
+        binary = self.binary_path()
+        if binary is None:
+            return TidalLoginState("failed", detail="tiddl binary not found in the container")
+        return await self.login.start(binary)
+
+    def login_state(self) -> TidalLoginState:
+        return self.login.state()
+
+    async def cancel_login(self) -> TidalLoginState:
+        return await self.login.cancel()
 
     async def test_connection(self) -> tuple[bool, TidalStatus, str]:
         status = await self.status()

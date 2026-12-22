@@ -624,3 +624,52 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
   .nav button { min-height: 44px; }
   .pl-item { min-height: 54px; }
 }
+
+/* Download source cards (Setup) — mobile-first */
+.source-settings { display: flex; flex-direction: column; gap: 12px; }
+.mode-pick { display: grid; gap: 8px; }
+.mode-option {
+  display: flex; gap: 10px; align-items: flex-start; cursor: pointer;
+  border: 1px solid var(--rule); border-radius: var(--r-md); padding: 12px 14px;
+  background: var(--bg-raised); min-height: 44px;
+}
+.mode-option.on { border-color: var(--rule-strong); background: var(--bg-hover); }
+.mode-option input { margin-top: 3px; width: 18px; height: 18px; flex: none; }
+.mode-option b { display: block; font-size: var(--f-sm); }
+.mode-option small { display: block; color: var(--text-3); font-size: var(--f-xs); line-height: 1.4; margin-top: 2px; }
+.source-list { display: grid; gap: 12px; }
+.source-card {
+  display: flex; flex-direction: column; gap: 8px;
+  border: 1px solid var(--rule); border-radius: var(--r-md); padding: 14px;
+  background: var(--bg-panel); min-width: 0;
+}
+.source-card.blocked { opacity: 0.82; }
+.source-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.source-heading { min-width: 0; }
+.source-name {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  font-weight: 650; font-size: var(--f-md);
+}
+.source-order { display: flex; gap: 6px; flex: none; }
+.btn.icon-btn { min-width: 40px; min-height: 40px; padding: 0; font-size: 16px; font-weight: 700; }
+.source-toggle { margin: 0; margin-left: 0; }
+.source-status { margin: 2px 0 0; }
+.source-note { margin: 0; font-size: var(--f-xs); line-height: 1.4; }
+.token-state { word-break: break-word; }
+.source-format { margin-top: 2px; }
+.source-login { margin-top: 4px; display: flex; flex-direction: column; gap: 8px; }
+.source-actions { flex-wrap: wrap; gap: 8px; }
+.login-box {
+  border: 1px dashed var(--rule-strong); border-radius: var(--r-sm); padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 6px; background: var(--bg-raised); min-width: 0;
+}
+.login-title { font-weight: 650; }
+.login-link { word-break: break-all; font-weight: 600; }
+.login-code { margin: 0; font-size: var(--f-lg); }
+.attempts { word-break: break-word; }
+
+@media (max-width: 520px) {
+  .source-card { padding: 12px; }
+  .source-head { gap: 8px; }
+  .source-actions .btn { flex: 1 1 100%; justify-content: center; }
+}
