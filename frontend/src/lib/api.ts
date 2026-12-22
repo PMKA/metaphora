@@ -504,8 +504,13 @@ export const api = {
   spotifyDisconnect: () => call<void>("POST", "/auth/spotify/disconnect"),
   lidarrWant: (artist: string, album: string) => call<{ message: string }>("POST", "/lidarr/want", { artist, album }),
   downloads: () => call<DownloadJob[]>("GET", "/downloads"),
-  downloadQueue: (body: { track_ids?: string[]; playlist_ids?: string[]; quality?: string; retry?: boolean }) =>
-    call<{ queued: number }>("POST", "/downloads", body),
+  downloadQueue: (body: {
+    track_ids?: string[];
+    playlist_ids?: string[];
+    quality?: string;
+    retry?: boolean;
+    source?: string;
+  }) => call<{ queued: number }>("POST", "/downloads", body),
   downloadPreview: (track_ids: string[]) =>
     call<DownloadPreview[]>("POST", "/downloads/preview", { track_ids }),
   downloadSettings: () => call<DownloadSettings>("GET", "/downloads/settings"),

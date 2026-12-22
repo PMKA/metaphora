@@ -116,6 +116,7 @@ class DownloadRequest(BaseModel):
     playlist_ids: list[str] | None = None
     quality: Literal["best", "flac", "ogg320", "ogg160", "aac", "high", "max"] | None = None
     retry: bool = False
+    source: str | None = None
 
 
 class DownloadAttemptOut(BaseModel):

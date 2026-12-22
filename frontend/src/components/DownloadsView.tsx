@@ -314,7 +314,7 @@ export function DownloadsView() {
   const active = list.filter((j) => j.status === "queued" || j.status === "running").length;
 
   const retry = async (job: DownloadJob) => {
-    await api.downloadQueue({ track_ids: [job.id], retry: true });
+    await api.downloadQueue({ track_ids: [job.id], retry: true, source: job.source });
     await jobs.reload();
   };
   const retryable = (job: DownloadJob) =>

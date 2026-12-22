@@ -997,7 +997,7 @@ class TidalFetcher:
             self.api, MatcherConfig(fuzzy_min_score=settings.fuzzy_min_score)
         )
         self.login = TidalDeviceLogin(self.auth, self.dir, settings.download_proxy)
-        self._qualities_cache: tuple[float, list[QualityOption]] | None = None
+        self._qualities_cache: tuple[float, int, list[QualityOption]] | None = None
 
     async def close(self) -> None:
         await self.login.close()
@@ -1123,8 +1123,14 @@ class TidalFetcher:
         if self.binary_path() is None or self.auth.session() is None:
             return declared
         now = time.monotonic()
-        if self._qualities_cache is not None and now - self._qualities_cache[0] < 300.0:
-            return list(self._qualities_cache[1])
+        try:
+            auth_stamp = self.auth.path.stat().st_mtime_ns
+        except OSError:
+            auth_stamp = 0
+        if self._qualities_cache is not None:
+            cached_at, cached_stamp, cached_options = self._qualities_cache
+            if cached_stamp == auth_stamp and now - cached_at < 300.0:
+                return list(cached_options)
         try:
             data = await self.api.subscription()
         except Exception:
@@ -1161,7 +1167,7 @@ class TidalFetcher:
                 )
             else:
                 out.append(option)
-        self._qualities_cache = (now, list(out))
+        self._qualities_cache = (now, auth_stamp, list(out))
         return out
 
     async def start_login(self) -> TidalLoginState:

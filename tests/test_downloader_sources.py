@@ -350,6 +350,42 @@ async def test_spotify_qualities_declared_menu_never_empty() -> None:
     assert options and options[0].id == "flac" and "FLAC" in options[0].label
 
 
+async def test_retry_can_target_a_specific_source_row(tmp_path: Path, db: Database) -> None:
+    await add_track(db, make_track("t1", isrc="SPOTIFYISRC", duration_ms=100))
+    async with db.session() as s:
+        s.add(
+            Download(
+                source_id="t1",
+                source="tidal",
+                url="u",
+                title="Fake Song",
+                artists=["Fake Artist"],
+                quality="high",
+                status="failed",
+                error="boom",
+            )
+        )
+        s.add(
+            Download(
+                source_id="t1",
+                source="spotify",
+                url="u",
+                title="Fake Song",
+                artists=["Fake Artist"],
+                quality="flac",
+                status="failed",
+                error="boom",
+            )
+        )
+    dl, _settings, fetcher = await make_env(db, tmp_path, api=FakeApi())
+    assert await dl.enqueue(["t1"], retry=True, retry_source="tidal") == 1
+    tidal_row = await row(db, "t1", "tidal")
+    spotify_row = await row(db, "t1", "spotify")
+    assert tidal_row is not None and tidal_row.status == "queued"
+    assert spotify_row is not None and spotify_row.status == "failed"
+    await fetcher.close()
+
+
 async def test_per_source_quality_is_saved_and_used(tmp_path: Path, db: Database) -> None:
     await add_track(db, make_track("t1", isrc="SPOTIFYISRC", duration_ms=100))
     dl, _settings, fetcher = await make_env(db, tmp_path, api=match_api())

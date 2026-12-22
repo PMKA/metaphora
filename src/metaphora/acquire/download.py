@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from metaphora.acquire.resolve_store import record_from_outcome, upsert_record
 from metaphora.acquire.sources import (
@@ -162,7 +163,7 @@ class Downloader:
         if source == "tidal":
             return "tidal_quality"
         if source == "spotify":
-            return "quality"
+            return "spotify_quality"
         return f"{source}_quality"
 
     async def source_mode(self) -> str:
@@ -266,6 +267,9 @@ class Downloader:
         if source == "tidal":
             return stored if stored in TIDAL_QUALITIES else self.settings.tidal_quality
         if source == "spotify":
+            if stored is None:
+                # Legacy single-provider key from before per-source settings.
+                stored = await DbKeyValueStore(self.db, prefix="dl:").get("quality")
             return stored if stored in QUALITIES else self.settings.download_quality
         return stored or spec.default_quality
 
@@ -419,6 +423,7 @@ class Downloader:
         *,
         limit: int | None = None,
         retry: bool = False,
+        retry_source: str | None = None,
     ) -> int:
         """Queue tracks for download. Returns how many tracks were newly queued."""
         qualities = QUALITIES + TIDAL_QUALITIES
@@ -453,9 +458,16 @@ class Downloader:
                     # Already matched in the library (any source).
                     continue
                 if retry and existing:
-                    candidate = existing[0]
-                    if candidate.status in ("failed", *REFUSED_STATUSES) and (
-                        candidate.source in PROVIDERS
+                    retry_rows = (
+                        [r for r in existing if r.source == retry_source.strip().lower()]
+                        if retry_source
+                        else existing
+                    )
+                    candidate = retry_rows[0] if retry_rows else None
+                    if (
+                        candidate is not None
+                        and candidate.status in ("failed", *REFUSED_STATUSES)
+                        and candidate.source in PROVIDERS
                     ):
                         await self._reset_row(
                             candidate,
@@ -560,37 +572,40 @@ class Downloader:
             return False
         candidate_quality = {s: await self._job_quality(s) for s in candidates}
         created = False
-        async with self.db.session() as s:
-            track = await s.get(Track, track_id)
-            if track is None or track.target_id is not None:
-                return False
-            existing = list(
-                (await s.scalars(select(Download).where(Download.source_id == track_id))).all()
-            )
-            if any(r.status in ("queued", "running", "done") for r in existing):
-                return False
-            tried = {r.source for r in existing}
-            source = next((s for s in candidates if s not in tried), None)
-            if source is None:
-                return False  # one attempt per source per track, all tried
-            quality = candidate_quality[source]
-            chain: list[Any] = []
-            for r in existing:
-                att = r.attempts if isinstance(r.attempts, list) else []
-                if len(att) > len(chain):
-                    chain = [dict(e) for e in att if isinstance(e, dict)]
-            s.add(
-                Download(
-                    source_id=track.source_id,
-                    source=source,
-                    url=track.url or "",
-                    title=track.title,
-                    artists=list(track.artists or []),
-                    quality=quality,
-                    attempts=chain,
+        try:
+            async with self.db.session() as s:
+                track = await s.get(Track, track_id)
+                if track is None or track.target_id is not None:
+                    return False
+                existing = list(
+                    (await s.scalars(select(Download).where(Download.source_id == track_id))).all()
                 )
-            )
-            created = True
+                if any(r.status in ("queued", "running", "done") for r in existing):
+                    return False
+                tried = {r.source for r in existing}
+                source = next((s for s in candidates if s not in tried), None)
+                if source is None:
+                    return False  # one attempt per source per track, all tried
+                quality = candidate_quality[source]
+                chain: list[Any] = []
+                for r in existing:
+                    att = r.attempts if isinstance(r.attempts, list) else []
+                    if len(att) > len(chain):
+                        chain = [dict(e) for e in att if isinstance(e, dict)]
+                s.add(
+                    Download(
+                        source_id=track.source_id,
+                        source=source,
+                        url=track.url or "",
+                        title=track.title,
+                        artists=list(track.artists or []),
+                        quality=quality,
+                        attempts=chain,
+                    )
+                )
+                created = True
+        except IntegrityError:
+            return False
         if created:
             self.wake()
         return created
@@ -797,8 +812,8 @@ class Downloader:
                 now = utcnow()
                 for row in rows:
                     source = row.source or "spotify"
-                    if mode == "single" and source != single:
-                        label = SOURCE_LABELS.get(single or "", single or "no source")
+                    if mode == "single" and single is not None and source != single:
+                        label = SOURCE_LABELS.get(single, single)
                         reason = (
                             f"Refused: single-source mode allows only {label}"
                             f" ({SOURCE_LABELS.get(source, source)} is blocked)"

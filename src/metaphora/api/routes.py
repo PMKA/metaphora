@@ -671,7 +671,11 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
             )
     if not ids:
         return {"queued": 0}
-    return {"queued": await dl.enqueue(ids, quality=body.quality, retry=body.retry)}
+    return {
+        "queued": await dl.enqueue(
+            ids, quality=body.quality, retry=body.retry, retry_source=body.source
+        )
+    }
 
 
 async def _source_entries(
