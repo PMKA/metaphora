@@ -43,12 +43,13 @@ button { font: inherit; color: inherit; }
 
 /* Shell ----------------------------------------------------------------- */
 
-.shell { display: grid; grid-template-rows: 44px 1fr; grid-template-columns: minmax(0, 1fr); height: 100%; min-width: 0; overflow-x: hidden; }
+.shell { display: flex; flex-direction: column; height: 100%; min-width: 0; overflow-x: hidden; }
 @supports (height: 100dvh) {
   .shell { height: 100dvh; }
 }
-.only-sm { display: none; }
+.only-sm, .btn.only-sm { display: none; }
 .topbar {
+  flex: none; height: 44px;
   display: flex; align-items: center; gap: 24px;
   padding: 0 16px; border-bottom: 1px solid var(--rule);
 }
@@ -68,7 +69,7 @@ button { font: inherit; color: inherit; }
 .conn .dot.on { background: var(--ok); }
 .conn .dot.off { background: var(--bad); }
 
-.body { display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr); min-height: 0; min-width: 0; }
+.body { flex: 1 1 auto; display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr); min-height: 0; min-width: 0; }
 .body.single { grid-template-columns: minmax(0, 1fr); }
 .main { overflow: auto; min-width: 0; }
 
@@ -179,7 +180,7 @@ button { font: inherit; color: inherit; }
 .empty { color: var(--text-2); padding: 64px 32px; max-width: 520px; }
 .empty h2 { color: var(--text); font-size: var(--f-lg); font-weight: 600; margin: 0 0 8px; }
 
-.notice { padding: 10px 32px; font-size: var(--f-sm); border-bottom: 1px solid var(--rule); color: var(--text-2); }
+.notice { flex: none; padding: 10px 32px; font-size: var(--f-sm); border-bottom: 1px solid var(--rule); color: var(--text-2); }
 .notice.bad { color: var(--bad); }
 .notice.ok { color: var(--ok); }
 .notice.warn { color: var(--warn); }
@@ -211,9 +212,9 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
   /* Mobile: the top bar wraps into a controls row plus a scrollable tab strip,
      the playlist list becomes a full-screen list until one is picked, and the
      rest of the page gets phone-sized padding and touch targets. */
-  .shell { grid-template-rows: auto 1fr; }
+  .shell { }
   .topbar {
-    flex-wrap: wrap; height: auto; min-height: 44px; gap: 4px 8px;
+    flex-wrap: wrap; height: auto; min-height: 44px; flex: none; gap: 4px 8px;
     padding: 6px max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
   }
   .topbar > * { order: 1; }
@@ -251,7 +252,7 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
   .tbl th, .tbl td { padding-left: 6px; padding-right: 6px; }
   .ellip { max-width: 46vw; }
   .hide-sm { display: none; }
-  .only-sm { display: inline-flex; }
+  .only-sm, .btn.only-sm { display: inline-flex; }
   .conn { display: none; }
   /* iOS zooms the page when an input under 16px is focused. */
   input, select, textarea { font-size: 16px; }
