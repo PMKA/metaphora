@@ -238,10 +238,17 @@ class TidalTrack:
     album_date: str | None = None
     album_total: int | None = None
     cover_id: str | None = None
+    audio_modes: tuple[str, ...] = ()
 
     @property
     def artist(self) -> str:
         return self.artists[0] if self.artists else ""
+
+    @property
+    def atmos_only(self) -> bool:
+        """True when Tidal offers this track in Dolby Atmos only (nothing stereo to fetch)."""
+        modes = {mode.strip().upper() for mode in self.audio_modes if mode.strip()}
+        return bool(modes) and all("ATMOS" in mode for mode in modes)
 
     @property
     def label(self) -> str:
@@ -266,6 +273,13 @@ def _clean_cover_id(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
+
+
+def _audio_modes(value: Any) -> tuple[str, ...]:
+    """Read the v1 ``audioModes`` list (missing or unexpected shapes mean unknown)."""
+    if not isinstance(value, list):
+        return ()
+    return tuple(str(mode).strip() for mode in value if isinstance(mode, str) and mode.strip())
 
 
 def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
@@ -309,6 +323,7 @@ def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
         track_number=data.get("trackNumber") if isinstance(data.get("trackNumber"), int) else None,
         disc_number=data.get("volumeNumber") if isinstance(data.get("volumeNumber"), int) else None,
         cover_id=_clean_cover_id(album_data.get("cover")),
+        audio_modes=_audio_modes(data.get("audioModes")),
     )
 
 
@@ -559,6 +574,15 @@ class TidalResolver:
                 # An ISRC can collide with an unrelated track: never trust the code alone.
                 sane: list[TidalTrack] = []
                 for t in isrc_hits:
+                    if t.atmos_only:
+                        log.info(
+                            "Tidal ISRC %s hit %s (%r) rejected: Dolby Atmos only",
+                            src_isrc,
+                            t.id,
+                            t.title,
+                        )
+                        rejected.append(RejectedCandidate(t, "atmos_only", "Dolby Atmos only"))
+                        continue
                     problem = checker.isrc_sanity_problem(source, t.as_library_track())
                     if problem:
                         log.info(
@@ -599,9 +623,26 @@ class TidalResolver:
             return ResolveOutcome(
                 "not_found", reason="No Tidal search results", rejected=tuple(rejected)
             )
+        # tiddl cannot fetch Dolby Atmos-only tracks (it skips them), so never pick one.
+        seen = {r.track.id for r in rejected}
+        playable: list[TidalTrack] = []
+        for t in candidates:
+            if t.atmos_only:
+                if t.id not in seen:
+                    seen.add(t.id)
+                    log.info("Tidal search hit %s (%r) rejected: Dolby Atmos only", t.id, t.title)
+                    rejected.append(RejectedCandidate(t, "atmos_only", "Dolby Atmos only"))
+                continue
+            playable.append(t)
+        candidates = playable
+        if not candidates:
+            return ResolveOutcome(
+                "no_match",
+                reason="only Dolby Atmos-only Tidal candidates",
+                rejected=tuple(rejected),
+            )
         if src_isrc:
             # The matcher's ISRC step would otherwise re-accept a colliding search hit.
-            seen = {r.track.id for r in rejected}
             sane_candidates: list[TidalTrack] = []
             for t in candidates:
                 if (t.isrc or "").strip().upper() == src_isrc:

@@ -76,6 +76,47 @@ def test_coverage_script_fixture_mode_writes_matches_and_reasons(tmp_path: Path)
     assert detail["3"]["rejected"] == []
 
 
+def test_coverage_script_marks_atmos_only_candidates_rejected(tmp_path: Path) -> None:
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            {
+                "tracks": [
+                    {
+                        "id": 237983578,
+                        "title": "Fake Song",
+                        "artist": "Fake Artist",
+                        "artists": [{"name": "Fake Artist"}],
+                        "album": {"title": "Album", "artist": {"name": "Fake Artist"}},
+                        "duration": 200,
+                        "isrc": "SPOTIFYISRC",
+                        "audioModes": ["DOLBY_ATMOS"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    csv_path = tmp_path / "coverage-sample.csv"
+    csv_path.write_text(
+        "n,artist,title,album,year,isrc,on_tidal (y/n)\n"
+        "1,Fake Artist,Fake Song,Album,2024,SPOTIFYISRC,\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), str(csv_path), "--fixture", str(fixture)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    detail = json.loads(csv_path.with_suffix(".detail.json").read_text(encoding="utf-8"))
+    refused = detail["1"]
+    assert refused["decision"] == "n" and refused["status"] == "no_match"
+    assert "Dolby Atmos" in refused["reason"]
+    assert [(c["id"], c["reason"]) for c in refused["rejected"]] == [("237983578", "atmos_only")]
+
+
 def test_coverage_script_records_isrc_conflict_and_rejected_candidates(tmp_path: Path) -> None:
     fixture = tmp_path / "fixture.json"
     fixture.write_text(

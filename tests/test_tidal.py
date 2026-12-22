@@ -50,6 +50,7 @@ def v1_track(track_id: int = 111, **overrides: object) -> dict[str, object]:
         "artist": {"id": 1, "name": "Fake Artist"},
         "artists": [{"id": 1, "name": "Fake Artist"}],
         "album": {"id": 9, "title": "Album", "cover": "a1-b2-c3"},
+        "audioModes": ["STEREO"],
     }
     data.update(overrides)
     return data
@@ -77,6 +78,7 @@ async def test_api_uses_v2_isrc_lookup_then_v1_track_details(tmp_path: Path) -> 
     assert track.artists == ("Fake Artist",) and track.album == "Album"
     assert track.isrc == "TIDALISRC" and track.duration_s == 200
     assert track.cover_id == "a1-b2-c3"
+    assert track.audio_modes == ("STEREO",) and not track.atmos_only
     assert v2.calls[0].request.headers["authorization"] == "Bearer SECRET-TOKEN-XYZ"
     assert v2.calls[0].request.headers["accept"] == "application/vnd.api+json"
     assert v2.calls[0].request.url.params["filter[isrc]"] == "TIDALISRC"
@@ -96,7 +98,9 @@ async def test_api_search_maps_results_and_appends_version(tmp_path: Path) -> No
                         "tracks": {
                             "items": [
                                 v1_track(222, title="Fake Song", version="Live"),
-                                v1_track(333, title="Other", isrc="OTHER"),
+                                v1_track(
+                                    333, title="Other", isrc="OTHER", audioModes=["DOLBY_ATMOS"]
+                                ),
                             ]
                         }
                     },
@@ -105,7 +109,9 @@ async def test_api_search_maps_results_and_appends_version(tmp_path: Path) -> No
             tracks = await api.search("Fake Song Fake Artist", limit=5)
     assert [t.id for t in tracks] == ["222", "333"]
     assert tracks[0].title == "Fake Song (Live)"
+    assert tracks[0].audio_modes == ("STEREO",) and not tracks[0].atmos_only
     assert tracks[1].title == "Other"
+    assert tracks[1].audio_modes == ("DOLBY_ATMOS",) and tracks[1].atmos_only
 
 
 async def test_api_429_and_401_classification(tmp_path: Path) -> None:
@@ -421,6 +427,101 @@ async def test_resolver_rejects_isrc_hit_of_different_version() -> None:
     assert [(r.track.id, r.reason, r.detail) for r in out.rejected] == [
         ("111", "isrc_conflict", "different version")
     ]
+
+
+async def test_resolver_skips_atmos_only_search_candidate_and_picks_next() -> None:
+    track = make_track(isrc=None, title="Fake Song", duration_ms=200_000, album="Album")
+    api = FakeApi(
+        default_search=[
+            # Would win the exact match (same album) if it were not Atmos-only.
+            tidal_track(
+                "237983578",
+                title="Fake Song",
+                duration_s=200,
+                isrc="ATMOSISRC",
+                audio_modes=("DOLBY_ATMOS",),
+            ),
+            tidal_track(
+                "63648317",
+                title="Fake Song",
+                album="Other Album",
+                duration_s=200,
+                isrc="STEREOISRC",
+                audio_modes=("STEREO",),
+            ),
+        ]
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert out.match.provider_id == "63648317"
+    assert out.match.method == "exact"
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("237983578", "atmos_only")]
+
+
+async def test_resolver_skips_atmos_only_isrc_hit_and_finds_normal_candidate() -> None:
+    track = make_track(
+        isrc="ABC123", title="Fake Song", artists=["Fake Artist"], duration_ms=200_000
+    )
+    api = FakeApi(
+        by_isrc={
+            "ABC123": [
+                tidal_track(
+                    "237983578",
+                    title="Fake Song",
+                    isrc="ABC123",
+                    duration_s=200,
+                    audio_modes=("DOLBY_ATMOS",),
+                )
+            ]
+        },
+        default_search=[
+            tidal_track(
+                "63648317",
+                title="Fake Song",
+                isrc="ABC123",
+                duration_s=200,
+                audio_modes=("STEREO",),
+            )
+        ],
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert out.match.provider_id == "63648317"
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("237983578", "atmos_only")]
+    assert api.calls == ["isrc:ABC123", "search:Fake Song Fake Artist"]
+
+
+async def test_resolver_refuses_when_only_atmos_candidates_exist() -> None:
+    track = make_track(
+        isrc="ABC123", title="Fake Song", artists=["Fake Artist"], duration_ms=200_000
+    )
+    atmos = tidal_track(
+        "237983578",
+        title="Fake Song",
+        isrc="ABC123",
+        duration_s=200,
+        audio_modes=("DOLBY_ATMOS",),
+    )
+    api = FakeApi(by_isrc={"ABC123": [atmos]}, default_search=[atmos])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match" and out.match is None
+    assert "Dolby Atmos" in out.reason
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("237983578", "atmos_only")]
+
+
+async def test_resolver_keeps_candidate_with_stereo_and_atmos_modes() -> None:
+    track = make_track(isrc=None, title="Fake Song", duration_ms=200_000)
+    api = FakeApi(
+        default_search=[
+            tidal_track(
+                "7001", title="Fake Song", duration_s=200, audio_modes=("STEREO", "DOLBY_ATMOS")
+            )
+        ]
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert out.match.provider_id == "7001"
+    assert out.rejected == ()
 
 
 async def test_resolver_exact_hit() -> None:
