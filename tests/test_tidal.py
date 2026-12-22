@@ -193,7 +193,7 @@ async def test_api_album_merges_items_endpoint_into_tracks(tmp_path: Path) -> No
     assert album.title == "Fake Album"
     assert album.artist == "Fake Artist" and album.album_artist == "Fake Artist"
     assert album.year == "2020" and album.cover_id == "a1-b2-c3"
-    assert album.track_total == 2 and len(album.tracks) == 2
+    assert album.track_total == 2 and len(album.tracks) == 2 and album.disc_total == 1
     first, second = album.tracks
     assert first.id == "602" and first.title == "First Song"
     assert first.artists == ("Fake Artist",) and first.artist == "Fake Artist"
@@ -323,6 +323,7 @@ async def test_api_album_keeps_multi_disc_track_numbers(tmp_path: Path) -> None:
             album = await api.album("777")
     assert album is not None
     assert album.track_total == 4 and len(album.tracks) == 4
+    assert album.disc_total == 2
     assert [(t.disc_number, t.track_number) for t in album.tracks] == [
         (1, 1),
         (1, 2),
@@ -330,6 +331,56 @@ async def test_api_album_keeps_multi_disc_track_numbers(tmp_path: Path) -> None:
         (2, 2),
     ]
     assert [t.album_total for t in album.tracks] == [4, 4, 4, 4]
+
+
+async def test_api_album_uses_items_total_when_number_of_tracks_under_counts(
+    tmp_path: Path,
+) -> None:
+    """numberOfTracks/numberOfVolumes can be smaller than the real item list."""
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    items = [
+        v1_album_item(711, title="One", trackNumber=1, volumeNumber=1),
+        v1_album_item(712, title="Two", trackNumber=2, volumeNumber=1),
+        v1_album_item(713, title="Three", trackNumber=1, volumeNumber=2),
+        v1_album_item(714, title="Four", trackNumber=2, volumeNumber=2),
+    ]
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/albums/777").mock(
+                return_value=httpx.Response(200, json=v1_album(777, tracks=2, volumes=1))
+            )
+            mock.get(f"{API_V1}/albums/777/items").mock(
+                return_value=httpx.Response(200, json=v1_album_items_page(items))
+            )
+            album = await api.album("777")
+    assert album is not None
+    assert len(album.tracks) == 4
+    assert album.track_total == 4
+    assert album.disc_total == 2
+    assert [t.album_total for t in album.tracks] == [4, 4, 4, 4]
+
+
+async def test_api_album_falls_back_to_metadata_counts_when_items_unavailable(
+    tmp_path: Path,
+) -> None:
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/albums/777").mock(
+                return_value=httpx.Response(200, json=v1_album(777, tracks=3, volumes=2))
+            )
+            mock.get(f"{API_V1}/albums/777/items").mock(
+                return_value=httpx.Response(404, json={"status": 404})
+            )
+            album = await api.album("777")
+    assert album is not None
+    assert album.tracks == ()
+    assert album.track_total == 3
+    assert album.disc_total == 2
 
 
 async def test_api_album_returns_none_when_album_is_missing(tmp_path: Path) -> None:

@@ -26,7 +26,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -393,6 +393,7 @@ class TidalAlbum:
     track_total: int = 0
     cover_id: str | None = None
     tracks: tuple[TidalTrack, ...] = ()
+    disc_total: int = 0
 
 
 def _album_item_track(raw: Any) -> dict[str, Any] | None:
@@ -453,12 +454,7 @@ def _album_from_v1(
                 track_number=parsed.track_number,
                 disc_number=parsed.disc_number,
                 album_date=parsed.album_date or release_date or None,
-                album_total=parsed.album_total
-                or (
-                    data.get("numberOfTracks")
-                    if isinstance(data.get("numberOfTracks"), int)
-                    else None
-                ),
+                album_total=None,
                 cover_id=parsed.cover_id or cover_id,
                 audio_modes=parsed.audio_modes,
                 audio_quality=parsed.audio_quality,
@@ -467,16 +463,30 @@ def _album_from_v1(
                 album_id=str(data.get("id") or ""),
             )
         )
-    total = data.get("numberOfTracks")
+    # numberOfTracks / numberOfVolumes describe the main edition and can under-count
+    # the real item list (e.g. a compilation of several discs): prefer what /items returned
+    # and fall back to the metadata only when no items were loaded.
+    meta_total = data.get("numberOfTracks")
+    meta_discs = data.get("numberOfVolumes")
+    meta_total = meta_total if isinstance(meta_total, int) and meta_total > 0 else 0
+    meta_discs = meta_discs if isinstance(meta_discs, int) and meta_discs > 0 else 0
+    total = len(tracks) or meta_total
+    if total:
+        tracks = [replace(t, album_total=total) for t in tracks]
+    discs = max(
+        (t.disc_number for t in tracks if isinstance(t.disc_number, int) and t.disc_number > 0),
+        default=0,
+    )
     return TidalAlbum(
         id=str(data.get("id") or ""),
         title=str(data.get("title") or ""),
         artist=artist,
         album_artist=artist,
         year=year,
-        track_total=total if isinstance(total, int) and total > 0 else len(tracks),
+        track_total=total,
         cover_id=cover_id,
         tracks=tuple(tracks),
+        disc_total=discs or meta_discs or (1 if tracks else 0),
     )
 
 

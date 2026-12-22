@@ -506,6 +506,7 @@ def _album_info_out(info: AlbumInfo, *, album_queued: bool) -> S.AlbumInfoOut:
             artist=album.artist,
             year=album.year,
             track_total=album.track_total or len(album.tracks),
+            disc_total=album.disc_total,
             is_compilation=status.is_compilation,
             is_single=status.is_single,
             is_matched=status.is_matched,

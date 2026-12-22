@@ -32,8 +32,11 @@ The **Matches** tab is the review screen for those stored Tidal decisions: each 
 
 **Album fill.** The **More** menu on a Missing or Matches row can also queue the whole
 album of the matched Tidal release. It shows the matched release (album, year, track
-count, how many tracks are already in your library), a release picker when the matched
-copy is a compilation or single (the studio album is the default), the track list with
+count from the release's full track list — which can be larger than Tidal's
+`numberOfTracks` metadata on compilations — plus the disc count on a multi-disc
+release, how many tracks are already in your library), a release picker when the matched
+copy is a compilation or single (the studio album is the default), the track list
+(grouped by disc when the release has more than one) with
 what is already owned, and a cost line (≈ MB, ≈ minutes at the Tidal hourly cap). The
 primary button queues the song plus the missing album tracks; "Queue song only" queues
 just the song. Album tracks go through the normal resolve/verify path (FLAC only, tags
