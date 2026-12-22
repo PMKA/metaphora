@@ -228,6 +228,10 @@ async def test_resolver_isrc_duration_mismatch_falls_through_to_no_match() -> No
     out = await TidalResolver(api).resolve(track)
     assert out.status == "no_match"
     assert "different length" in out.reason
+    assert [(r.track.id, r.reason) for r in out.rejected] == [
+        ("111", "different length"),
+        ("222", "different length"),
+    ]
 
 
 async def test_resolver_rejects_isrc_hit_with_different_title_and_falls_through() -> None:
@@ -280,7 +284,7 @@ async def test_resolver_isrc_collision_is_never_matched_without_alternative() ->
         }
     )
     out = await TidalResolver(api).resolve(track)
-    assert out.status != "matched" and out.match is None
+    assert out.status == "not_found" and out.match is None
     assert [(r.track.id, r.reason) for r in out.rejected] == [("3713", "isrc_conflict")]
 
 
@@ -387,7 +391,8 @@ async def test_resolver_rejects_isrc_hit_from_different_artist() -> None:
         }
     )
     out = await TidalResolver(api).resolve(track)
-    assert out.status != "matched"
+    assert api.calls[:2] == ["isrc:ABC123", "search:Fake Song Fake Artist"]
+    assert out.status == "not_found" and out.match is None
     assert [(r.track.id, r.reason, r.detail) for r in out.rejected] == [
         ("111", "isrc_conflict", "different artist")
     ]
@@ -411,7 +416,8 @@ async def test_resolver_rejects_isrc_hit_of_different_version() -> None:
         }
     )
     out = await TidalResolver(api).resolve(track)
-    assert out.status != "matched"
+    assert api.calls[:2] == ["isrc:ABC123", "search:Fake Song Fake Artist"]
+    assert out.status == "not_found" and out.match is None
     assert [(r.track.id, r.reason, r.detail) for r in out.rejected] == [
         ("111", "isrc_conflict", "different version")
     ]

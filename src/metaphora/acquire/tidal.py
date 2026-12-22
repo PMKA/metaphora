@@ -554,18 +554,11 @@ class TidalResolver:
                 # A malformed ISRC or a v2 hiccup should not block the title+artist search.
                 log.info("Tidal ISRC lookup failed (%s); trying search", exc)
                 hits = []
-            kept = [
-                t
-                for t in hits
-                if (t.isrc or "").strip().upper() == src_isrc
-                and _within_duration(
-                    track.duration_ms, t.duration_s, self.config.exact_duration_tolerance_s
-                )
-            ]
-            if kept:
+            isrc_hits = [t for t in hits if (t.isrc or "").strip().upper() == src_isrc]
+            if isrc_hits:
                 # An ISRC can collide with an unrelated track: never trust the code alone.
                 sane: list[TidalTrack] = []
-                for t in kept:
+                for t in isrc_hits:
                     problem = checker.isrc_sanity_problem(source, t.as_library_track())
                     if problem:
                         log.info(
@@ -576,6 +569,10 @@ class TidalResolver:
                             problem,
                         )
                         rejected.append(RejectedCandidate(t, "isrc_conflict", problem))
+                    elif not _within_duration(
+                        track.duration_ms, t.duration_s, self.config.exact_duration_tolerance_s
+                    ):
+                        rejected.append(RejectedCandidate(t, "different length"))
                     else:
                         sane.append(t)
                 if sane:

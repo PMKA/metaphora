@@ -191,8 +191,9 @@ class Matcher:
         """Why an ISRC hit looks like a different recording ('' when it agrees).
 
         ISRCs collide in practice: a wrong track can carry the source's code. An ISRC
-        hit therefore also has to agree on title, artist and version words, with the
-        same thresholds as the fuzzy matcher.
+        hit therefore also has to agree on title, artist and version words: the same
+        artist threshold as the fuzzy matcher and the title-only similarity threshold
+        (fuzzy_min_score), which is stricter than the fuzzy matcher's composite score.
         """
         entry = _Entry(
             track=track,
