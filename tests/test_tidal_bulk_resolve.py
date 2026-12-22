@@ -620,6 +620,10 @@ def test_bulk_reason_buckets_group_isrc_length_conflicts() -> None:
     assert (
         mod.reason_bucket("only ISRC-length-conflicting Tidal candidates") == "isrc_length_conflict"
     )
+    assert (
+        mod.reason_bucket("only ISRC-conflicting or length-conflicting Tidal candidates")
+        == "isrc_conflict_or_length"
+    )
 
 
 def test_request_pacer_stays_under_100_requests_per_minute() -> None:

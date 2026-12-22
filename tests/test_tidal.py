@@ -256,6 +256,23 @@ async def test_resolver_refuses_isrc_length_conflict_coming_back_from_search() -
     assert api.calls == ["isrc:GBGLW0500037", "search:Wandering Eye Fake Artist"]
 
 
+async def test_resolver_refuses_when_isrc_conflict_and_length_conflict_candidates_remain() -> None:
+    track = make_track(isrc="ABC123", title="Fake Song", duration_ms=200_000)
+    wrong_title = tidal_track("111", title="Other Song", isrc="ABC123", duration_s=200)
+    wrong_length = tidal_track("112", title="Fake Song", isrc="ABC123", duration_s=230)
+    api = FakeApi(
+        by_isrc={"ABC123": [wrong_title, wrong_length]},
+        default_search=[wrong_title, wrong_length],
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match" and out.match is None
+    assert out.reason == "only ISRC-conflicting or length-conflicting Tidal candidates"
+    assert [(r.track.id, r.reason) for r in out.rejected] == [
+        ("111", "isrc_conflict"),
+        ("112", "isrc_length_conflict"),
+    ]
+
+
 async def test_resolver_isrc_length_conflict_falls_through_to_matching_version() -> None:
     track = make_track(
         isrc="USCH38400020",

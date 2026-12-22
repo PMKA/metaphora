@@ -678,6 +678,12 @@ class TidalResolver:
                         if t.id not in seen:
                             seen.add(t.id)
                             detail = _duration_conflict_detail(track.duration_ms, t.duration_s)
+                            log.info(
+                                "Tidal search hit %s (%r) rejected: ISRC length differs (%s)",
+                                t.id,
+                                t.title,
+                                detail,
+                            )
                             rejected.append(RejectedCandidate(t, "isrc_length_conflict", detail))
                         continue
                 sane_candidates.append(t)
