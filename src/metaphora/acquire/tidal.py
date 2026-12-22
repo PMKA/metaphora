@@ -7,10 +7,11 @@ passed to tiddl through the environment; nothing here logs a token.
 Resolution reuses :mod:`metaphora.core.matching` so Tidal candidates follow the
 same rules as the library matcher (ISRC, exact, fuzzy, version-word guard and
 the ambiguity margin). An ISRC hit must also agree with the source on title,
-artist and version, or it is refused as an ISRC conflict (`isrc_conflict`) and
-resolution falls back to the title+artist search. Downloads try Tidal first and
-only accept real FLAC files whose tags match the Spotify track they were
-resolved for.
+artist and version, or it is refused as an ISRC conflict (`isrc_conflict`), and
+on duration (`isrc_length_conflict`); either way resolution falls back to the
+title+artist search, and the search path never re-accepts that same-ISRC
+candidate. Downloads try Tidal first and only accept real FLAC files whose tags
+match the Spotify track they were resolved for.
 """
 
 from __future__ import annotations
@@ -519,6 +520,13 @@ def _within_duration(duration_ms: int | None, duration_s: int | None, tol: float
     return abs(duration_ms / 1000 - duration_s) <= tol
 
 
+def _duration_conflict_detail(duration_ms: int | None, duration_s: int | None) -> str:
+    if duration_ms is None or duration_s is None:
+        return ""
+    spotify_s = duration_ms / 1000
+    return f"Tidal {duration_s}s vs Spotify {spotify_s:.1f}s ({duration_s - spotify_s:+.1f}s)"
+
+
 class TidalResolver:
     """Resolve a Spotify track to one confident Tidal track, using the Matcher."""
 
@@ -596,7 +604,15 @@ class TidalResolver:
                     elif not _within_duration(
                         track.duration_ms, t.duration_s, self.config.exact_duration_tolerance_s
                     ):
-                        rejected.append(RejectedCandidate(t, "different length"))
+                        detail = _duration_conflict_detail(track.duration_ms, t.duration_s)
+                        log.info(
+                            "Tidal ISRC %s hit %s (%r) rejected: length differs (%s)",
+                            src_isrc,
+                            t.id,
+                            t.title,
+                            detail,
+                        )
+                        rejected.append(RejectedCandidate(t, "isrc_length_conflict", detail))
                     else:
                         sane.append(t)
                 if sane:
@@ -642,24 +658,44 @@ class TidalResolver:
                 rejected=tuple(rejected),
             )
         if src_isrc:
-            # The matcher's ISRC step would otherwise re-accept a colliding search hit.
+            # The matcher's ISRC step would otherwise re-accept a colliding or
+            # length-mismatched search hit that the ISRC lookup already refused.
             sane_candidates: list[TidalTrack] = []
+            blocked_conflict = blocked_length = False
             for t in candidates:
                 if (t.isrc or "").strip().upper() == src_isrc:
                     problem = checker.isrc_sanity_problem(source, t.as_library_track())
                     if problem:
+                        blocked_conflict = True
                         if t.id not in seen:
                             seen.add(t.id)
                             rejected.append(RejectedCandidate(t, "isrc_conflict", problem))
                         continue
+                    if not _within_duration(
+                        track.duration_ms, t.duration_s, self.config.exact_duration_tolerance_s
+                    ):
+                        blocked_length = True
+                        if t.id not in seen:
+                            seen.add(t.id)
+                            detail = _duration_conflict_detail(track.duration_ms, t.duration_s)
+                            log.info(
+                                "Tidal search hit %s (%r) rejected: ISRC length differs (%s)",
+                                t.id,
+                                t.title,
+                                detail,
+                            )
+                            rejected.append(RejectedCandidate(t, "isrc_length_conflict", detail))
+                        continue
                 sane_candidates.append(t)
             candidates = sane_candidates
             if not candidates:
-                return ResolveOutcome(
-                    "no_match",
-                    reason="only ISRC-conflicting Tidal candidates",
-                    rejected=tuple(rejected),
-                )
+                if blocked_length and blocked_conflict:
+                    reason = "only ISRC-conflicting or length-conflicting Tidal candidates"
+                elif blocked_length:
+                    reason = "only ISRC-length-conflicting Tidal candidates"
+                else:
+                    reason = "only ISRC-conflicting Tidal candidates"
+                return ResolveOutcome("no_match", reason=reason, rejected=tuple(rejected))
 
         index = LibraryIndex(t.as_library_track() for t in candidates)
         result = Matcher(index, self.config).match(source)

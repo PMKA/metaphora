@@ -125,6 +125,8 @@ REASON_BUCKETS = {
     "nothing to compare": "no_match",
     "only Dolby Atmos-only Tidal candidates": "atmos_only",
     "only ISRC-conflicting Tidal candidates": "isrc_conflict",
+    "only ISRC-length-conflicting Tidal candidates": "isrc_length_conflict",
+    "only ISRC-conflicting or length-conflicting Tidal candidates": "isrc_conflict_or_length",
     "different length": "different length",
     "different artist": "different artist",
     "different version": "different version",
