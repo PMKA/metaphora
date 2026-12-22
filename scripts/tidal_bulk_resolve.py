@@ -943,7 +943,7 @@ async def verify_streamable(args: argparse.Namespace) -> int:
     try:
         rows = con.execute(
             "SELECT source_id, tidal_id FROM resolve_results "
-            "WHERE decision = 'matched' AND tidal_id IS NOT NULL "
+            "WHERE decision = 'match' AND tidal_id IS NOT NULL "
             "AND COALESCE(ignored, 0) = 0 ORDER BY source_id"
         ).fetchall()
     finally:

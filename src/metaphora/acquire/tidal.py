@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -1014,9 +1015,57 @@ class TidalDeviceLogin:
     async def close(self) -> None:
         await self.cancel()
 
+    def _make_login_dir(self) -> Path:
+        """An empty TIDDL_PATH for the device flow.
+
+        ``tiddl auth login`` answers "Already logged in." and exits 0 when
+        ``auth.json`` already exists, which would skip the device code entirely.
+        Running the flow in a clean directory always starts a real login; the
+        new token is installed over the working one only after it succeeds.
+        """
+        self.tiddl_dir.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=".login-", dir=self.tiddl_dir))
+
+    def _install_auth(self, login_dir: Path) -> bool:
+        new_auth = login_dir / "auth.json"
+        if TidalAuth(login_dir).state().status != "signed_in":
+            return False
+        target = self.tiddl_dir / "auth.json"
+        backup = login_dir / "auth.json.previous"
+        had_old = target.exists()
+        if had_old:
+            shutil.copy2(target, backup)
+        with contextlib.suppress(OSError):
+            os.chmod(new_auth, 0o600)
+        os.replace(new_auth, target)
+        self.auth._stamp = None
+        if self.auth.state().status == "signed_in":
+            return True
+        # Put the working token back; the caller reports the login as failed.
+        if had_old and backup.exists():
+            with contextlib.suppress(OSError):
+                os.replace(backup, target)
+            self.auth._stamp = None
+        return False
+
     async def _run(self, binary: Path) -> None:
+        try:
+            login_dir = self._make_login_dir()
+        except OSError as exc:
+            self._state = TidalLoginState(
+                "failed",
+                detail=f"Could not prepare Tidal sign-in: {exc.__class__.__name__}",
+                started_at=self._state.started_at,
+            )
+            return
+        try:
+            await self._run_flow(binary, login_dir)
+        finally:
+            shutil.rmtree(login_dir, True)
+
+    async def _run_flow(self, binary: Path, login_dir: Path) -> None:
         env = dict(os.environ)
-        env["TIDDL_PATH"] = str(self.tiddl_dir)
+        env["TIDDL_PATH"] = str(login_dir)
         env.update(_proxy_env(self.proxy))
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1086,15 +1135,26 @@ class TidalDeviceLogin:
                 started_at=self._state.started_at,
             )
             return
-        self.auth._stamp = None
-        if self.auth.state().status == "signed_in":
-            self._state = TidalLoginState(
-                "done", detail="Signed in to Tidal", started_at=self._state.started_at
-            )
-        elif proc.returncode == 0:
+        new_state = TidalAuth(login_dir).state()
+        if new_state.status == "signed_in":
+            try:
+                installed = self._install_auth(login_dir)
+            except OSError as exc:
+                self._state = TidalLoginState(
+                    "failed",
+                    detail=f"Could not save the Tidal session: {exc.__class__.__name__}",
+                    started_at=self._state.started_at,
+                )
+                return
+            if installed:
+                self._state = TidalLoginState(
+                    "done", detail="Signed in to Tidal", started_at=self._state.started_at
+                )
+                return
+        if proc.returncode == 0:
             self._state = TidalLoginState(
                 "failed",
-                detail="tiddl finished but no Tidal session was written",
+                detail="tiddl finished without a usable Tidal session",
                 started_at=self._state.started_at,
             )
         else:
