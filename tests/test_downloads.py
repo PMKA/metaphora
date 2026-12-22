@@ -334,3 +334,21 @@ def test_rate_limit_error_detection() -> None:
         "completed files are kept"
     )
     assert not is_rate_limit_error("this track does not offer the requested format (flac)")
+
+
+async def test_simultaneous_throttles_make_one_pause(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from metaphora.acquire.download import Downloader
+    from metaphora.config import Settings
+    from metaphora.db.engine import Database, migrate
+
+    settings = Settings(data_dir=tmp_path, inbox_dir=tmp_path / "in", library_dir=tmp_path / "lib")
+    await __import__("asyncio").to_thread(migrate, settings.db_path)
+    db = Database(settings.db_path)
+    try:
+        dl = Downloader(db, settings)
+        first = await dl._pause()
+        assert await dl._pause() == first
+        assert await dl._pause() == first
+        assert await dl.paused_until() == first
+    finally:
+        await db.close()

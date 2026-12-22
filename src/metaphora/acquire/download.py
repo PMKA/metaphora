@@ -233,6 +233,9 @@ class Downloader:
         from metaphora.db.engine import DbKeyValueStore
 
         store = DbKeyValueStore(self.db, prefix="dl:")
+        current = await self.paused_until()
+        if current is not None:
+            return current  # several workers hit the same throttle together: one pause
         try:
             streak = int(await store.get("pause_streak") or 0)
         except ValueError:
