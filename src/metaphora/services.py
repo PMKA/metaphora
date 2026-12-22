@@ -75,6 +75,10 @@ class Services:
         self._tasks.append(asyncio.create_task(self.scheduler.run_forever(), name="scheduler"))
         if s.sync_on_start:
             self._tasks.append(asyncio.create_task(self._startup_sync(), name="startup-sync"))
+        elif self.engine is not None:
+            # Files filed while the app was down or rate-limited should show as in-library
+            # without asking Spotify for anything.
+            self._tasks.append(asyncio.create_task(self._startup_rematch(), name="startup-rematch"))
         if s.import_enabled:
             assert s.inbox_dir and s.library_dir
             self.importer = InboxImporter(
@@ -226,6 +230,10 @@ class Services:
 
     async def _startup_sync(self) -> None:
         await self.run_sync("startup")
+
+    async def _startup_rematch(self) -> None:
+        await asyncio.sleep(5)
+        await self.run_sync("rematch", offline=True)
 
     async def _after_import(self, count: int, track_ids: list[str] | None = None) -> None:
         """New files landed: rescan the library, then re-match the playlists they belong to."""

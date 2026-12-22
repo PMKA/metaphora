@@ -366,6 +366,10 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
 .progress-bar { width: 140px; height: 4px; background: var(--rule); border-radius: 2px; overflow: hidden; flex: none; }
 .progress-bar i { display: block; height: 100%; background: var(--accent); transition: width 0.4s ease; }
 .dl-progress-text { font-size: var(--f-xs); color: var(--text-2); font-variant-numeric: tabular-nums; }
+.dl-stages { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
+.dl-stage { font-size: var(--f-xs); color: var(--text-3); border: 1px solid var(--rule); border-radius: 999px; padding: 0 8px; }
+.dl-stage.active { color: var(--accent); border-color: var(--accent); }
+.dl-stage.done { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, transparent); }
 .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
 .filters .field { min-width: 160px; }
 .filters input.field { flex: 1; min-width: 220px; }

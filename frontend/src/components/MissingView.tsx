@@ -71,12 +71,48 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     jobs.reload();
   };
 
+  const [rematching, setRematching] = useState(false);
+  const rematch = async () => {
+    setRematching(true);
+    try {
+      await api.sync(undefined, true);
+      // The offline re-match takes a few seconds; look again afterwards.
+      setTimeout(() => {
+        missing.reload();
+        jobs.reload();
+        setRematching(false);
+      }, 6000);
+    } catch {
+      setRematching(false);
+    }
+  };
+
+  const [note, setNote] = useState<string | null>(null);
   const downloadAll = async () => {
     if (filtered.length === 0) return;
     setBusy(true);
+    setNote(null);
     try {
-      await api.downloadQueue({ track_ids: filtered.map((t) => t.id) });
+      const { queued } = await api.downloadQueue({ track_ids: filtered.map((t) => t.id) });
       jobs.reload();
+      if (queued > 0) {
+        setNote(`Queued ${queued} track${queued === 1 ? "" : "s"}. Watch them on the Downloads tab.`);
+      } else {
+        const tally = { done: 0, noFlac: 0, active: 0 };
+        for (const t of filtered) {
+          const st = jobById.get(t.id)?.status;
+          if (st === "done") tally.done += 1;
+          else if (st === "no_flac") tally.noFlac += 1;
+          else if (st === "queued" || st === "running") tally.active += 1;
+        }
+        const bits = [
+          tally.done > 0 && `${tally.done} already downloaded`,
+          tally.noFlac > 0 && `${tally.noFlac} have no FLAC on Spotify`,
+          tally.active > 0 && `${tally.active} already in the queue`,
+        ].filter(Boolean);
+        setNote(`Nothing new to queue${bits.length ? ` — ${bits.join(", ")}` : ""}.`);
+        if (tally.done > 0) await rematch();
+      }
     } finally {
       setBusy(false);
     }
@@ -164,6 +200,12 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
               )}
             </div>
           )}
+          {note && (
+            <p className="page-sub" style={{ marginTop: 4 }}>
+              {note}
+              {rematching && " Matching the library…"}
+            </p>
+          )}
           <div className="sort-row faint">
             Sort by{" "}
             {(["artist", "title", "playlists"] as const).map((k) => (
@@ -222,7 +264,21 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                     const job = jobById.get(t.id);
                     if (job && (job.status === "queued" || job.status === "running"))
                       return <span className="faint"> {job.status === "queued" ? "queued…" : "downloading…"}</span>;
-                    if (job?.status === "done") return <span className="faint"> in inbox, filing soon</span>;
+                    if (job?.status === "done") {
+                      // Filed into the library already; the row stays "missing" until a re-match
+                      // finds it in Navidrome, so offer to run that now.
+                      return job.dest_path ? (
+                        <span className="faint">
+                          {" "}
+                          filed — waiting to be matched{" "}
+                          <button type="button" className="linkish" disabled={rematching} onClick={rematch}>
+                            {rematching ? "matching…" : "match now"}
+                          </button>
+                        </span>
+                      ) : (
+                        <span className="faint"> in inbox, being filed</span>
+                      );
+                    }
                     if (job?.status === "no_flac")
                       return (
                         <span className="status-partial" title={job.error}>

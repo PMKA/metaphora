@@ -30,6 +30,17 @@ function elapsed(startedAt: string | null): string {
   return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
 }
 
+function Stages({ download, tagging, filing }: { download: boolean; tagging: boolean; filing: boolean }) {
+  const step = (label: string, cls: string) => <span className={`dl-stage ${cls}`}>{label}</span>;
+  return (
+    <div className="dl-stages">
+      {step("Download", download ? "done" : "")}
+      {step("Tag", tagging ? (filing ? "done" : "active") : "")}
+      {step("File", filing ? "done" : "")}
+    </div>
+  );
+}
+
 function Progress({ job }: { job: DownloadJob }) {
   if (job.status === "queued") return <span className="dim">Waiting…</span>;
   if (job.status === "running") {
@@ -37,17 +48,20 @@ function Progress({ job }: { job: DownloadJob }) {
     const total = job.bytes_total_est;
     const pct = total && total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
     return (
-      <div className="dl-progress">
-        <div className="progress-bar">
-          <i style={{ width: `${pct ?? 0}%` }} />
+      <div>
+        <div className="dl-progress">
+          <div className="progress-bar">
+            <i style={{ width: `${pct ?? 0}%` }} />
+          </div>
+          <span className="dl-progress-text">
+            {pct !== null && total
+              ? `${mb(done)} / ~${mb(total)} · ${pct}%`
+              : `${mb(done)} downloaded`}
+            {job.started_at && <> · {elapsed(job.started_at)}</>}
+            {job.bitrate && <span className="faint"> · {(job.bitrate / 1_000_000).toFixed(1)} Mbps</span>}
+          </span>
         </div>
-        <span className="dl-progress-text">
-          {pct !== null && total
-            ? `${mb(done)} / ~${mb(total)} · ${pct}%`
-            : `${mb(done)} downloaded`}
-          {job.started_at && <> · {elapsed(job.started_at)}</>}
-          {job.bitrate && <span className="faint"> · {(job.bitrate / 1_000_000).toFixed(1)} Mbps</span>}
-        </span>
+        <Stages download tagging={false} filing={false} />
       </div>
     );
   }
@@ -58,14 +72,23 @@ function Progress({ job }: { job: DownloadJob }) {
           <div className="ellip" style={{ maxWidth: 360 }} title={job.dest_path}>
             Filed → {job.dest_path}
           </div>
-          {job.bytes_done != null && <div className="t-sub">{mb(job.bytes_done)}</div>}
+          <div className="dl-progress">
+            {job.bytes_done != null && <span className="t-sub">{mb(job.bytes_done)}</span>}
+            <Stages download tagging filing />
+          </div>
         </div>
       );
     }
     return (
-      <span className="faint">
-        In inbox — tagging / filing…{job.bytes_done != null ? ` (${mb(job.bytes_done)})` : ""}
-      </span>
+      <div>
+        <div className="dl-progress">
+          <div className="progress-bar"><i style={{ width: "100%" }} /></div>
+          <span className="dl-progress-text">
+            downloaded{job.bytes_done != null ? ` ${mb(job.bytes_done)}` : ""} — tagging and filing…
+          </span>
+        </div>
+        <Stages download tagging filing={false} />
+      </div>
     );
   }
   return (
