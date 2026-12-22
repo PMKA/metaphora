@@ -168,6 +168,16 @@ class Download(Base):
     matched_by: Mapped[str | None] = mapped_column(String(16))
     match_score: Mapped[float | None] = mapped_column()
     matched_label: Mapped[str | None] = mapped_column(String(500))
+    # Per-source outcome chain for this track: [{"source", "status", "reason"}]
+    attempts: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    # True when a person picked this source for the job (no fallback allowed).
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Tidal candidate ids tried (and why each was refused), newest last.
+    candidate_tried: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    # Other versions offered for review after the chosen copy could not be streamed.
+    alternatives: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    # A person picked this exact Tidal candidate ("Use this").
+    chosen_candidate_id: Mapped[str | None] = mapped_column(String(64))
 
 
 class ResolveResult(Base):

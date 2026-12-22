@@ -81,7 +81,7 @@ async def test_fetcher_status_states(tmp_path: Path, caplog: pytest.LogCaptureFi
     fetcher2 = TidalFetcher(settings2)
     unsigned = await fetcher2.status()
     assert unsigned.status == "not_signed_in" and not unsigned.configured
-    assert "tiddl login" in unsigned.detail or "tiddl auth login" in unsigned.detail
+    assert "Sign in to Tidal" in unsigned.detail
     await fetcher2.close()
 
     write_auth(tiddl, token="SECRET-TOKEN-ABC", user_id="777", country="NZ")
@@ -107,7 +107,7 @@ async def test_fetcher_status_states(tmp_path: Path, caplog: pytest.LogCaptureFi
     fetcher4 = TidalFetcher(settings2)
     expired = await fetcher4.status()
     assert expired.status == "expired" and expired.expired and not expired.signed_in
-    assert "tiddl auth login" in expired.detail
+    assert "Session expired" in expired.detail and "sign in to Tidal" in expired.detail
     assert "SECRET-TOKEN-ABC" not in caplog.text
     await fetcher4.close()
 

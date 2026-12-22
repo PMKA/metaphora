@@ -10,9 +10,13 @@ const LABEL: Record<DownloadJob["status"], string> = {
   done: "Done",
   failed: "Failed",
   no_flac: "No FLAC",
-  not_found: "Not on Tidal",
+  not_found: "Not found",
+  not_streamable: "Not streamable on Tidal",
+  needs_review: "Needs review",
   no_match: "No confident match",
   skipped: "Already in library",
+  rate_limited: "Rate limited",
+  blocked: "Refused (source settings)",
 };
 
 const CLASS: Record<DownloadJob["status"], string> = {
@@ -22,12 +26,42 @@ const CLASS: Record<DownloadJob["status"], string> = {
   failed: "badge bad",
   no_flac: "badge warn",
   not_found: "badge warn",
+  not_streamable: "badge warn",
+  needs_review: "badge warn",
   no_match: "badge warn",
   skipped: "badge muted",
+  rate_limited: "badge warn",
+  blocked: "badge warn",
 };
 
 function sourceLabel(source: string): string {
-  return source === "tidal" ? "Tidal" : "Spotify";
+  return source === "tidal" ? "Tidal" : source === "spotify" ? "Spotify" : source;
+}
+
+function qualityLabel(source: string, quality: string): string {
+  if (source === "tidal") {
+    if (quality === "high") return "FLAC 16-bit / 44.1 kHz";
+    if (quality === "max") return "FLAC up to 24-bit / 192 kHz";
+  }
+  if (source === "spotify" && quality === "flac") return "FLAC (lossless)";
+  return quality;
+}
+
+function Attempts({ job }: { job: DownloadJob }) {
+  if (!job.attempts || job.attempts.length === 0) return null;
+  const detail = job.attempts
+    .map((a) => `${a.source}: ${a.status}${a.reason ? ` (${a.reason})` : ""}`)
+    .join(" → ");
+  return (
+    <div className="t-sub attempts" title={detail}>
+      {job.attempts.map((a, i) => (
+        <span key={`${a.source}-${i}`} title={a.reason || undefined}>
+          {i > 0 && " → "}
+          {a.source}: <b>{a.status}</b>
+        </span>
+      ))}
+    </div>
+  );
 }
 
 function MatchInfo({ job }: { job: DownloadJob }) {
@@ -140,7 +174,11 @@ function Progress({ job }: { job: DownloadJob }) {
   return (
     <div
       className={`ellip ${
-        job.status === "failed" ? "status-failed" : job.status === "skipped" ? "dim" : "status-partial"
+        job.status === "failed"
+          ? "status-failed"
+          : job.status === "skipped" || job.status === "blocked"
+            ? "dim"
+            : "status-partial"
       }`}
       style={{ maxWidth: 360 }}
       title={job.error}
@@ -149,10 +187,14 @@ function Progress({ job }: { job: DownloadJob }) {
         (job.status === "no_flac"
           ? `No FLAC on ${sourceLabel(job.source)}`
           : job.status === "not_found"
-            ? `Not on ${sourceLabel(job.source)}`
+            ? `Not found on ${sourceLabel(job.source)}`
             : job.status === "no_match"
               ? "No confident match"
-              : "Download failed")}
+              : job.status === "rate_limited"
+                ? `Rate limited on ${sourceLabel(job.source)}`
+                : job.status === "blocked"
+                  ? "Refused by source settings"
+                  : "Download failed")}
     </div>
   );
 }
@@ -226,7 +268,7 @@ function BatchPanel({
         <div className="stat-card">
           <span className="stat-label">Refused</span>
           <b className="stat-value status-partial">{p.refused}</b>
-          <span className="stat-sub">no match or no FLAC</span>
+          <span className="stat-sub">no match, no FLAC or source blocked</span>
         </div>
         <div className="stat-card">
           <span className="stat-label">Failed</span>
@@ -276,14 +318,17 @@ export function DownloadsView() {
   const active = list.filter((j) => j.status === "queued" || j.status === "running").length;
 
   const retry = async (job: DownloadJob) => {
-    await api.downloadQueue({ track_ids: [job.id], retry: true });
+    await api.downloadQueue({ track_ids: [job.id], retry: true, source: job.source });
     await jobs.reload();
   };
   const retryable = (job: DownloadJob) =>
     job.status === "failed" ||
     job.status === "not_found" ||
+    job.status === "not_streamable" ||
     job.status === "no_match" ||
-    job.status === "no_flac";
+    job.status === "no_flac" ||
+    job.status === "rate_limited" ||
+    job.status === "blocked";
 
   const pause = async () => {
     setPauseBusy(true);
@@ -397,9 +442,14 @@ export function DownloadsView() {
                     <td className="first">
                       <div className="t-title">{j.title}</div>
                       <div className="t-sub">
-                        {j.artists.join(", ")} · <span className="badge muted">{sourceLabel(j.source)}</span>{" "}
-                        <span className="badge muted">{j.quality}</span>
+                        {j.artists.join(", ")} ·{" "}
+                        <span className="badge muted">
+                          {sourceLabel(j.source)}
+                          {j.pinned ? " · chosen" : ""}
+                        </span>{" "}
+                        <span className="badge muted">{qualityLabel(j.source, j.quality)}</span>
                       </div>
+                      <Attempts job={j} />
                       <MatchInfo job={j} />
                     </td>
                     <td>

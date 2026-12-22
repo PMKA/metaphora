@@ -138,6 +138,13 @@ class Settings(BaseSettings):
         default="tidal,spotify",
         description="Provider order for resolving/downloading missing tracks.",
     )
+    download_source_mode: Literal["fallback", "single"] = Field(
+        default="fallback",
+        description=(
+            "'fallback' tries enabled sources in order; 'single' allows only the "
+            "first enabled source and refuses the others."
+        ),
+    )
     spotify_download_enabled: bool = Field(
         default=True, description="Allow Spotify as a download source."
     )

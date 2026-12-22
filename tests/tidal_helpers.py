@@ -106,10 +106,14 @@ class FakeApi:
         by_isrc: dict[str, list[TidalTrack]] | None = None,
         search: dict[str, list[TidalTrack]] | None = None,
         default_search: list[TidalTrack] | None = None,
+        subscription: dict[str, Any] | None = None,
+        subscription_error: Exception | None = None,
     ) -> None:
         self.isrc_map = by_isrc or {}
         self.search_map = search or {}
         self.default_search = default_search or []
+        self.subscription_data = subscription or {}
+        self.subscription_error = subscription_error
         self.calls: list[str] = []
 
     async def by_isrc(self, isrc: str) -> list[TidalTrack]:
@@ -123,8 +127,26 @@ class FakeApi:
                 return list(tracks)[:limit]
         return list(self.default_search)[:limit]
 
+    async def track(self, track_id: str) -> TidalTrack | None:
+        self.calls.append(f"track:{track_id}")
+        pool = list(self.default_search)
+        for items in self.isrc_map.values():
+            pool.extend(items)
+        for items in self.search_map.values():
+            pool.extend(items)
+        for t in pool:
+            if t.id == track_id:
+                return t
+        return None
+
     async def ping(self) -> None:
         self.calls.append("ping")
+
+    async def subscription(self) -> dict[str, Any]:
+        self.calls.append("subscription")
+        if self.subscription_error is not None:
+            raise self.subscription_error
+        return dict(self.subscription_data)
 
 
 def tidal_track(
@@ -137,6 +159,9 @@ def tidal_track(
     isrc: str | None = "TIDALISRC",
     cover_id: str | None = None,
     audio_modes: tuple[str, ...] = (),
+    audio_quality: str = "",
+    stream_ready: bool | None = None,
+    allow_streaming: bool | None = None,
 ) -> TidalTrack:
     return TidalTrack(
         id=tid,
@@ -148,6 +173,9 @@ def tidal_track(
         isrc=isrc,
         cover_id=cover_id,
         audio_modes=audio_modes,
+        audio_quality=audio_quality,
+        stream_ready=stream_ready,
+        allow_streaming=allow_streaming,
     )
 
 

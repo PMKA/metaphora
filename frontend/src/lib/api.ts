@@ -104,13 +104,31 @@ export type ImportRow = {
 
 export type LibraryHit = { id: string; label: string; duration: number | null };
 
+export type DownloadAttempt = {
+  source: string;
+  status: string;
+  reason: string;
+};
+
 export type DownloadJob = {
   id: string;
   source: "spotify" | "tidal" | string;
   title: string;
   artists: string[];
   quality: string;
-  status: "queued" | "running" | "done" | "failed" | "no_flac" | "not_found" | "no_match" | "skipped";
+  status:
+    | "queued"
+    | "running"
+    | "done"
+    | "failed"
+    | "no_flac"
+    | "not_found"
+    | "not_streamable"
+    | "needs_review"
+    | "no_match"
+    | "skipped"
+    | "rate_limited"
+    | "blocked";
   error: string;
   file_name: string | null;
   bytes_done: number | null;
@@ -122,6 +140,20 @@ export type DownloadJob = {
   matched_by: string | null;
   match_score: number | null;
   matched_label: string | null;
+  attempts: DownloadAttempt[];
+  candidate_tried: { provider_id?: string; status?: string; reason?: string }[];
+  alternatives: {
+    provider_id: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    duration_s?: number | null;
+    isrc?: string | null;
+    quality?: string;
+    same_recording?: boolean;
+    reason?: string;
+  }[];
+  pinned: boolean;
   created_at: string;
   updated_at: string;
 };
@@ -139,12 +171,69 @@ export type TidalStatus = {
   account: string | null;
   country: string | null;
   quality: string;
+  expires_at: string | null;
+  last_refreshed_at: string | null;
+  refresh_available: boolean;
 };
 
 export type SpotifyStatus = {
   enabled: boolean;
   healthy: boolean;
   paused_until: string | null;
+  configured?: boolean;
+  signed_in?: boolean;
+  detail?: string;
+  account?: string | null;
+  quality?: string;
+};
+
+export type SourceQuality = {
+  id: string;
+  label: string;
+  note: string;
+  available: boolean | null;
+};
+
+export type SourceInfo = {
+  name: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+  order: number;
+  quality: string;
+  qualities: SourceQuality[];
+  quality_verified: boolean;
+  login: "device_code" | "oauth" | string;
+  state: string;
+  ready: boolean;
+  configured: boolean;
+  signed_in: boolean;
+  expired: boolean;
+  binary: boolean;
+  detail: string;
+  account: string | null;
+  country: string | null;
+  paused_until: string | null;
+  hourly_cap: number | null;
+  expires_at: string | null;
+  last_refreshed_at: string | null;
+  refresh_available: boolean;
+  allowed: boolean;
+};
+
+export type SourceLogin = {
+  source: string;
+  state: string;
+  url: string | null;
+  code: string | null;
+  detail: string;
+  started_at: string | null;
+};
+
+export type DownloadSources = {
+  mode: "fallback" | "single" | string;
+  single_source: string | null;
+  sources: SourceInfo[];
 };
 
 export type DownloadSettings = {
@@ -157,7 +246,9 @@ export type DownloadSettings = {
   max_auto: number;
   gap_seconds: number;
   paused_until: string | null;
+  mode: "fallback" | "single" | string;
   sources: string[];
+  source_list: SourceInfo[];
   spotify_enabled: boolean;
   tidal_enabled: boolean;
   tidal_quality: string;
@@ -428,27 +519,47 @@ export const api = {
   spotifyDisconnect: () => call<void>("POST", "/auth/spotify/disconnect"),
   lidarrWant: (artist: string, album: string) => call<{ message: string }>("POST", "/lidarr/want", { artist, album }),
   downloads: () => call<DownloadJob[]>("GET", "/downloads"),
-  downloadQueue: (body: { track_ids?: string[]; playlist_ids?: string[]; quality?: string; retry?: boolean }) =>
-    call<{ queued: number }>("POST", "/downloads", body),
+  downloadQueue: (body: {
+    track_ids?: string[];
+    playlist_ids?: string[];
+    quality?: string;
+    retry?: boolean;
+    source?: string;
+  }) => call<{ queued: number }>("POST", "/downloads", body),
   downloadPreview: (track_ids: string[]) =>
     call<DownloadPreview[]>("POST", "/downloads/preview", { track_ids }),
+  downloadCandidate: (track_id: string, body: { provider_id?: string; skip?: boolean }) =>
+    call<{ queued: number }>("POST", `/downloads/${track_id}/candidate`, body),
   downloadSettings: () => call<DownloadSettings>("GET", "/downloads/settings"),
+  downloadSources: () => call<DownloadSources>("GET", "/downloads/sources"),
   setDownloadSettings: (s: {
     quality?: string;
     auto?: boolean;
     workers?: number;
     max_auto?: number;
-    sources?: ("tidal" | "spotify")[];
+    mode?: "fallback" | "single";
+    sources?: string[];
+    source_enabled?: Record<string, boolean>;
+    source_quality?: Record<string, string>;
     spotify_enabled?: boolean;
     tidal_enabled?: boolean;
     tidal_quality?: "high" | "max";
   }) => call<DownloadSettings>("PUT", "/downloads/settings", s),
+  sourceLoginStart: (source: string) =>
+    call<SourceLogin>("POST", `/downloads/sources/${encodeURIComponent(source)}/login`),
+  sourceLoginState: (source: string) =>
+    call<SourceLogin>("GET", `/downloads/sources/${encodeURIComponent(source)}/login`),
+  sourceLoginCancel: (source: string) =>
+    call<SourceLogin>("POST", `/downloads/sources/${encodeURIComponent(source)}/login/cancel`),
   tidalTest: () => call<TidalTest>("POST", "/downloads/tidal/test"),
   matches: () => call<MatchRow[]>("GET", "/matches"),
   matchSkip: (trackId: string, ignored: boolean) =>
     call<void>("PATCH", `/matches/${encodeURIComponent(trackId)}`, { ignored }),
-  matchQueue: (track_ids?: string[]) =>
-    call<MatchQueueResult>("POST", "/matches/queue", track_ids ? { track_ids } : {}),
+  matchQueue: (track_ids?: string[], source?: string) =>
+    call<MatchQueueResult>("POST", "/matches/queue", {
+      ...(track_ids ? { track_ids } : {}),
+      ...(source ? { source } : {}),
+    }),
   matchUnqueue: (trackId: string) =>
     call<{ removed: number }>("POST", `/matches/${encodeURIComponent(trackId)}/unqueue`),
   resolveStart: (track_ids?: string[], force = false) =>
