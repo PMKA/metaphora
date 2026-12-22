@@ -90,7 +90,7 @@ export function SetupView({ status, onChange }: { status: Status; onChange: () =
           </p>
 
           <hr className="rule" />
-          <h2 className="page-title">Spotify</h2>
+          <h2 className="page-title">Spotify app</h2>
           <p>
             Status:{" "}
             <span className={source.ready ? "status-ok" : source.configured ? "status-partial" : "status-failed"}>

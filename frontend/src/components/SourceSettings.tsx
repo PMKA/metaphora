@@ -216,49 +216,113 @@ export function SourceSettings({
         Pick which downloaders Metaphora may use and in what order. These settings are saved in the
         database and override the container environment.
       </p>
-      <div className="mode-pick" role="radiogroup" aria-label="Download source mode">
-        <label className={`mode-option${dl.mode !== "single" ? " on" : ""}`}>
-          <input
-            type="radio"
-            name="download-source-mode"
-            checked={dl.mode !== "single"}
-            disabled={busy !== null}
-            onChange={() => void update({ mode: "fallback" }, "mode")}
-          />
-          <span>
-            <b>Ordered fallback chain</b>
-            <small>
-              Try the first enabled source. On a refusal, pause or failure it falls to the next
-              enabled source — at most one attempt per source per track.
-            </small>
-          </span>
-        </label>
-        <label className={`mode-option${singleMode ? " on" : ""}`}>
-          <input
-            type="radio"
-            name="download-source-mode"
-            checked={singleMode}
-            disabled={busy !== null}
-            onChange={() => void update({ mode: "single" }, "mode")}
-          />
-          <span>
-            <b>Single source only</b>
-            <small>
-              Use only the first enabled source below. Other sources are refused, not merely
-              skipped, and refused rows say so.
-            </small>
-          </span>
-        </label>
-      </div>
-      {singleMode && (
-        <p className="callout warn source-note">
-          Single-source mode: only <b>{singleLabel}</b> is allowed. Reorder the cards or switch the
-          enabled toggles to choose another source.
+
+      <div className="order-card">
+        <h3 className="source-section-title">Download order</h3>
+        <div className="mode-pick" role="radiogroup" aria-label="Download source mode">
+          <label className={`mode-option${dl.mode !== "single" ? " on" : ""}`}>
+            <input
+              type="radio"
+              name="download-source-mode"
+              checked={dl.mode !== "single"}
+              disabled={busy !== null}
+              onChange={() => void update({ mode: "fallback" }, "mode")}
+            />
+            <span>
+              <b>Ordered fallback chain</b>
+              <small>
+                Try the first enabled source, then the next enabled one when it refuses or fails.
+              </small>
+            </span>
+          </label>
+          <label className={`mode-option${singleMode ? " on" : ""}`}>
+            <input
+              type="radio"
+              name="download-source-mode"
+              checked={singleMode}
+              disabled={busy !== null}
+              onChange={() => void update({ mode: "single" }, "mode")}
+            />
+            <span>
+              <b>Single source only</b>
+              <small>
+                Use only the first enabled source below. Other sources are refused, not merely
+                skipped.
+              </small>
+            </span>
+          </label>
+        </div>
+        <p className="dim source-note">
+          Fallback triggers: rate-limit pause, not found, no FLAC, download error or verification
+          failure — at most one attempt per source per track. A track that finished on one source is
+          not tried on another.
         </p>
-      )}
+        {singleMode && (
+          <p className="callout warn source-note">
+            Single-source mode: only <b>{singleLabel}</b> is used; refused rows say so.
+          </p>
+        )}
+        <ol className="order-list">
+          {sources.map((s, index) => (
+            <li key={s.name} className={`order-row${s.enabled ? "" : " off"}`}>
+              <span className="order-pos" aria-hidden="true">
+                {index + 1}
+              </span>
+              <label className="toggle order-enable">
+                <input
+                  type="checkbox"
+                  checked={s.enabled}
+                  disabled={busy !== null}
+                  onChange={(e) =>
+                    void update({ source_enabled: { [s.name]: e.target.checked } }, s.name)
+                  }
+                />{" "}
+                <span>{s.label}</span>
+              </label>
+              {singleMode && index === 0 && s.enabled && <span className="badge ok">single</span>}
+              {singleMode && index > 0 && s.enabled && (
+                <span className="badge warn">not used</span>
+              )}
+              <span className="order-state t-sub">{stateTitle(s)}</span>
+              <span className="source-order">
+                <button
+                  type="button"
+                  className="btn quiet icon-btn"
+                  aria-label={`Move ${s.label} up`}
+                  title="Higher priority"
+                  disabled={index === 0 || busy !== null}
+                  onClick={() => move(index, -1)}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  className="btn quiet icon-btn"
+                  aria-label={`Move ${s.label} down`}
+                  title="Lower priority"
+                  disabled={index === sources.length - 1 || busy !== null}
+                  onClick={() => move(index, 1)}
+                >
+                  ↓
+                </button>
+              </span>
+            </li>
+          ))}
+        </ol>
+        {enabled.length === 0 && (
+          <p className="status-partial">No source is enabled; nothing will be queued.</p>
+        )}
+        {dl.tidal_hourly_cap > 0 && (
+          <p className="dim source-note">
+            Tidal runs one download at a time with a gap and a cap of {dl.tidal_hourly_cap} per
+            hour.
+          </p>
+        )}
+        {msg && <p className={msg.ok ? "status-ok" : "status-failed"}>{msg.text}</p>}
+      </div>
 
       <div className="source-list">
-        {sources.map((s, index) => {
+        {sources.map((s) => {
           const selected = s.qualities.find((q) => q.id === s.quality);
           return (
             <article key={s.name} className={`source-card${s.allowed ? "" : " blocked"}`}>
@@ -270,51 +334,9 @@ export function SourceSettings({
                     {!s.enabled && <span className="badge muted">Disabled</span>}
                     {singleMode && !s.allowed && <span className="badge warn">Not used</span>}
                   </div>
-                  <div className="t-sub">
-                    Priority {index + 1} · {s.description}
-                  </div>
-                </div>
-                <div className="source-order">
-                  <button
-                    type="button"
-                    className="btn quiet icon-btn"
-                    aria-label={`Move ${s.label} up`}
-                    title="Higher priority"
-                    disabled={index === 0 || busy !== null}
-                    onClick={() => move(index, -1)}
-                  >
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    className="btn quiet icon-btn"
-                    aria-label={`Move ${s.label} down`}
-                    title="Lower priority"
-                    disabled={index === sources.length - 1 || busy !== null}
-                    onClick={() => move(index, 1)}
-                  >
-                    ↓
-                  </button>
+                  <div className="t-sub">{s.description}</div>
                 </div>
               </header>
-
-              <label className="toggle source-toggle">
-                <input
-                  type="checkbox"
-                  checked={s.enabled}
-                  disabled={busy !== null}
-                  onChange={(e) =>
-                    void update({ source_enabled: { [s.name]: e.target.checked } }, s.name)
-                  }
-                />{" "}
-                Enabled for downloads
-              </label>
-
-              {singleMode && !s.allowed && (
-                <p className="source-note status-partial">
-                  Refused in single-source mode: only {singleLabel} is used.
-                </p>
-              )}
 
               <p className="source-status">
                 <span className={stateClass(s)}>
@@ -324,6 +346,12 @@ export function SourceSettings({
                       ? `Paused until ${timeOf(s.paused_until)}`
                       : s.detail || stateTitle(s)}
                 </span>
+                {selected && (
+                  <span className="t-sub">
+                    {" "}
+                    · {selected.label}
+                  </span>
+                )}
               </p>
               {s.account && s.state === "ready" && (
                 <p className="t-sub">
@@ -426,15 +454,6 @@ export function SourceSettings({
           );
         })}
       </div>
-      {enabled.length === 0 && (
-        <p className="status-partial">No source is enabled; nothing will be queued.</p>
-      )}
-      {dl.tidal_hourly_cap > 0 && (
-        <p className="dim source-note">
-          Tidal runs one download at a time with a gap and a cap of {dl.tidal_hourly_cap} per hour.
-        </p>
-      )}
-      {msg && <p className={msg.ok ? "status-ok" : "status-failed"}>{msg.text}</p>}
     </section>
   );
 }
