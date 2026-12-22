@@ -235,9 +235,125 @@ async def test_resolver_isrc_duration_mismatch_falls_through_to_no_match() -> No
     assert out.status == "no_match"
     assert "different length" in out.reason
     assert [(r.track.id, r.reason) for r in out.rejected] == [
-        ("111", "different length"),
+        ("111", "isrc_length_conflict"),
         ("222", "different length"),
     ]
+    assert out.rejected[0].detail == "Tidal 230s vs Spotify 200.0s (+30.0s)"
+
+
+async def test_resolver_refuses_isrc_length_conflict_coming_back_from_search() -> None:
+    # The search fallback returns the same ISRC hit; the matcher's ISRC step must
+    # not re-accept it after the ISRC lookup already refused it for length.
+    track = make_track(
+        isrc="GBGLW0500037", title="Wandering Eye", artists=["Fake Artist"], duration_ms=305_000
+    )
+    bad = tidal_track("395895944", title="Wandering Eye", isrc="GBGLW0500037", duration_s=590)
+    api = FakeApi(by_isrc={"GBGLW0500037": [bad]}, default_search=[bad])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match" and out.match is None
+    assert out.reason == "only ISRC-length-conflicting Tidal candidates"
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("395895944", "isrc_length_conflict")]
+    assert api.calls == ["isrc:GBGLW0500037", "search:Wandering Eye Fake Artist"]
+
+
+async def test_resolver_isrc_length_conflict_falls_through_to_matching_version() -> None:
+    track = make_track(
+        isrc="USCH38400020",
+        title="Love Is A Battlefield",
+        artists=["Fake Artist"],
+        duration_ms=247_000,
+        album="Album",
+    )
+    bad = tidal_track(
+        "1395047",
+        title="Love Is A Battlefield",
+        isrc="USCH38400020",
+        duration_s=323,
+        album="Other Album",
+    )
+    good = tidal_track(
+        "254869243",
+        title="Love Is A Battlefield",
+        isrc="OTHERISRC",
+        duration_s=249,
+        album="Album",
+    )
+    api = FakeApi(by_isrc={"USCH38400020": [bad]}, default_search=[bad, good])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert (out.match.provider_id, out.match.method) == ("254869243", "exact")
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("1395047", "isrc_length_conflict")]
+
+
+@pytest.mark.parametrize(
+    ("tidal_duration_s", "matched"),
+    [(203, True), (204, False)],
+)
+async def test_resolver_isrc_length_tolerance_is_three_seconds(
+    tidal_duration_s: int, matched: bool
+) -> None:
+    track = make_track(isrc="ABC123", duration_ms=200_000, title="Fake Song")
+    hit = tidal_track("111", isrc="ABC123", duration_s=tidal_duration_s)
+    api = FakeApi(by_isrc={"ABC123": [hit]}, default_search=[hit])
+    out = await TidalResolver(api).resolve(track)
+    if matched:
+        assert out.status == "matched" and out.match is not None
+        assert out.match.provider_id == "111"
+    else:
+        assert out.status == "no_match" and out.match is None
+        assert [(r.track.id, r.reason) for r in out.rejected] == [("111", "isrc_length_conflict")]
+
+
+# The r28 dense dry-resolve rows where an identical ISRC came back with a Tidal
+# duration more than 5 s away from Spotify's. Fake Tidal with one same-ISRC hit
+# (returned by both lookup and search); every one must refuse, not match.
+ISRC_LENGTH_OUTLIERS = [
+    ("Wandering Eye", "GBGLW0500037", 305_000, 590),
+    ("Another Planet - Bruno's VIP Mix", "USUYG1498307", 348_750, 204),
+    ("Love Is A Battlefield", "USCH38400020", 247_026, 323),
+    ("Would I Lie To You?", "USCA29200183", 204_386, 277),
+    ("Clock Ticker", "USLD91740204", 171_412, 236),
+    ("Fifteen - Oxford Remix", "GB2LD0901382", 318_626, 353),
+    ("Rivers Of Babylon", "DED167800019", 256_626, 224),
+    ("D.A.N.C.E.", "FR0NT0700420", 209_986, 242),
+    ("MMMBop", "USMR19786791", 237_453, 267),
+    (
+        "It Only Happens - (Duet With Doug Williams) [Live]",
+        "AUMU07900069",
+        280_746,
+        259,
+    ),
+    ("December, 1963 (Oh What a Night!)", "USRH10175221", 197_146, 212),
+    (
+        "Ragga Bomb (with Ragga Twins) - Skrillex & Zomboy Remix",
+        "USAT21404402",
+        230_395,
+        243,
+    ),
+    ("The raft", "NZDP00900004", 421_666, 433),
+    ("I'm Real - Murder Remix", "USSM10106881", 262_133, 252),
+    ("Gentle White Noise - Seamless", "SEXGF2200666", 173_500, 164),
+    ("Bad and Boujee (feat. Lil Uzi Vert)", "QMCE31600796", 334_466, 343),
+    ("Sober", "AUXN21507296", 194_664, 202),
+    ("Paradise", "QT3F22407227", 129_516, 123),
+    ("Lumberjack", "UKK761800701", 291_235, 285),
+]
+
+
+@pytest.mark.parametrize(
+    ("title", "isrc", "duration_ms", "tidal_duration_s"),
+    ISRC_LENGTH_OUTLIERS,
+)
+async def test_resolver_refuses_isrc_length_outliers(
+    title: str, isrc: str, duration_ms: int, tidal_duration_s: int
+) -> None:
+    track = make_track(isrc=isrc, title=title, duration_ms=duration_ms)
+    hit = tidal_track("9001", title=title, isrc=isrc, duration_s=tidal_duration_s)
+    api = FakeApi(by_isrc={isrc: [hit]}, default_search=[hit])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match" and out.match is None
+    assert out.reason == "only ISRC-length-conflicting Tidal candidates"
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("9001", "isrc_length_conflict")]
 
 
 async def test_resolver_rejects_isrc_hit_with_different_title_and_falls_through() -> None:
