@@ -393,18 +393,37 @@ async def queue_matches(
                 if job.source == "tidal" and job.provider_id:
                     tidal_by_track[job.source_id] = job
         taken_provider: dict[str, str] = {}
-        if any(j.provider_id for j in tidal_by_track.values()):
-            for job in (
-                await s.scalars(
-                    select(Download).where(
-                        Download.source == "tidal",
-                        Download.status.in_(("queued", "running", "done")),
-                        Download.provider_id.is_not(None),
-                    )
+        for job in tidal_by_track.values():
+            if job.provider_id:
+                taken_provider.setdefault(job.provider_id, job.source_id)
+        for job in (
+            await s.scalars(
+                select(Download).where(
+                    Download.source == "tidal",
+                    Download.status.in_(("queued", "running", "done")),
+                    Download.provider_id.is_not(None),
                 )
-            ).all():
-                if job.provider_id and job.source_id != "":
-                    taken_provider.setdefault(job.provider_id, job.source_id)
+            )
+        ).all():
+            if job.provider_id:
+                taken_provider.setdefault(job.provider_id, job.source_id)
+        # A queued job has no provider_id until it starts; use the resolve row of every
+        # track with an active or finished download so the same Tidal track is not
+        # queued again by a later run.
+        active_rows = (
+            await s.execute(
+                select(ResolveResult.tidal_id, Download.source_id)
+                .join(Download, Download.source_id == ResolveResult.source_id)
+                .where(
+                    Download.status.in_(("queued", "running", "done")),
+                    ResolveResult.decision == "match",
+                    ResolveResult.tidal_id.is_not(None),
+                )
+            )
+        ).all()
+        for tidal_id, source_id in active_rows:
+            if tidal_id:
+                taken_provider.setdefault(str(tidal_id), str(source_id))
 
     seen_tidal: set[str] = set()
     to_queue: list[str] = []

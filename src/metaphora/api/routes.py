@@ -891,11 +891,18 @@ async def unqueue_match(track_id: str, svc: Svc) -> S.UnqueueOut:
     async with svc.db.session() as s:
         if await s.get(ResolveResult, track_id) is None and await s.get(Track, track_id) is None:
             raise HTTPException(404, "No such track")
+        running = (
+            await s.scalars(
+                select(Download).where(Download.source_id == track_id, Download.status == "running")
+            )
+        ).all()
+        if running:
+            raise HTTPException(
+                409, "A download is running for this track; it will finish and cannot be unqueued."
+            )
         rows = (
             await s.scalars(
-                select(Download).where(
-                    Download.source_id == track_id, Download.status.in_(("queued", "running"))
-                )
+                select(Download).where(Download.source_id == track_id, Download.status == "queued")
             )
         ).all()
         removed = len(rows)

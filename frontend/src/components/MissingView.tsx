@@ -328,7 +328,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                     ) : null;
                     if (!job)
                       return (
-                        <button type="button" className="linkish" onClick={() => downloadOne(t)}>
+                        <button type="button" className="btn sm" onClick={() => downloadOne(t)}>
                           download
                         </button>
                       );
@@ -401,7 +401,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                         {srcTag}{" "}
                         <button
                           type="button"
-                          className="linkish status-failed"
+                          className="btn sm status-failed"
                           title={jobDetail(job)}
                           onClick={() => downloadOne(t)}
                         >

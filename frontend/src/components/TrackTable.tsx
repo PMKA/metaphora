@@ -70,20 +70,32 @@ export function TrackTable({
               <td className="last">
                 {missing ? (
                   <>
-                    <div className="nowrap">
+                    <div className="row-status nowrap">
                       <span className={`tag ${t.ignored ? "ignored" : "none"}`}>{t.ignored ? "ignored" : "missing"}</span>
-                      {t.reason && !t.ignored && t.reason !== "no close match" && <span className="faint"> · {t.reason}</span>}
+                      {t.reason && !t.ignored && t.reason !== "no close match" && (
+                        <span className="t-sub row-reason"> · {t.reason}</span>
+                      )}
                     </div>
-                    <div className="stores">
-                      {t.links.map((l) => (
-                        <a key={l.store} href={l.url} target="_blank" rel="noreferrer">
-                          {l.store}
-                        </a>
-                      ))}
-                      <button className="linkish" onClick={() => setOpen(open === t.id ? null : t.id)}>
-                        {open === t.id ? "close" : "choose…"}
-                      </button>
+                    <div className="row-actions">
                       {extraAction?.(t)}
+                      <details className="menu">
+                        <summary>More</summary>
+                        <div className="menu-panel">
+                          {t.links.length > 0 && <div className="menu-label">Buy or rip</div>}
+                          {t.links.map((l) => (
+                            <a key={l.store} href={l.url} target="_blank" rel="noreferrer">
+                              {l.store}
+                            </a>
+                          ))}
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => setOpen(open === t.id ? null : t.id)}
+                          >
+                            {open === t.id ? "Close picker" : "Choose from library…"}
+                          </button>
+                        </div>
+                      </details>
                     </div>
                   </>
                 ) : (

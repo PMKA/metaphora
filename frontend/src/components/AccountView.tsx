@@ -1,7 +1,14 @@
 import { useState } from "react";
 import { api, type TotpSecret } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
+import { applyTextSize, getTextSize, type TextSize } from "../lib/prefs";
 import { RecoveryCodes } from "./AuthView";
+
+const SIZE_LABELS: Record<TextSize, string> = {
+  compact: "Compact",
+  default: "Default",
+  large: "Large",
+};
 
 export function AccountView({ username, onLoggedOut }: { username: string; onLoggedOut: () => void }) {
   const account = useAsync(api.account, []);
@@ -9,6 +16,7 @@ export function AccountView({ username, onLoggedOut }: { username: string; onLog
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
   const [pwMsg, setPwMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [textSize, setTextSize] = useState<TextSize>(getTextSize);
 
   const [totpPassword, setTotpPassword] = useState("");
   const [newTotp, setNewTotp] = useState<TotpSecret | null>(null);
@@ -52,6 +60,29 @@ export function AccountView({ username, onLoggedOut }: { username: string; onLog
             >
               Sign out
             </button>
+          </div>
+
+          <hr className="rule" />
+          <h2 className="page-title">Text size</h2>
+          <p>
+            Scales the whole interface on this device. Saved in this browser, so your phone can keep
+            its own size.
+          </p>
+          <div className="text-size-group" role="group" aria-label="Text size">
+            {(Object.keys(SIZE_LABELS) as TextSize[]).map((size) => (
+              <button
+                key={size}
+                type="button"
+                className={`chip${textSize === size ? " on" : ""}`}
+                aria-pressed={textSize === size}
+                onClick={() => {
+                  setTextSize(size);
+                  applyTextSize(size);
+                }}
+              >
+                {SIZE_LABELS[size]}
+              </button>
+            ))}
           </div>
 
           <hr className="rule" />

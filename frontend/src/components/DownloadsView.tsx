@@ -410,7 +410,7 @@ export function DownloadsView() {
                         </button>
                       )}
                     </td>
-                    <td className="hide-sm show-card">
+                    <td className="show-card">
                       <Progress job={j} />
                     </td>
                     <td className="last hide-sm nowrap dim" title={when(j.updated_at)}>
