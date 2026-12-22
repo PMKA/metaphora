@@ -417,6 +417,12 @@ async def test_queue_matches_runs_normal_guards_and_queues_each_tidal_id_once(
     queued = sorted(j.source_id for j in jobs if j.status == "queued")
     assert queued == ["m1", "m2", "m6"]
 
+    # Another track matching the same Tidal id is refused even before the first
+    # queued job has started (queued rows have no provider_id yet).
+    only_dupe = await queue_matches(db, dl, ["m3"])
+    assert only_dupe.queued == 0
+    assert only_dupe.skipped_same_tidal == 1
+
     # Second call queues nothing: the normal path sees the active jobs.
     again = await queue_matches(db, dl, all_ids)
     assert again.queued == 0

@@ -611,7 +611,7 @@ export function MatchesView() {
                                   </button>
                                 </>
                               )}
-                              {(r.job_status === "queued" || r.job_status === "running") && (
+                              {r.job_status === "queued" && (
                                 <button
                                   type="button"
                                   className="linkish"

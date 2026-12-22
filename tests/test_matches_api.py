@@ -313,7 +313,20 @@ def test_matches_skip_queue_guards_and_unqueue(tmp_path: Path) -> None:
         assert skipped.json()["queued"] == 0
         assert skipped.json()["skipped_ignored"] == 1
 
-        # Unqueue removes the queued/running download row for a track.
+        # Unqueue removes the queued download row for a track, but never a running one.
+        client.post("/api/downloads/pause", json={"source": "all", "minutes": 60}, headers=headers)
+        _db(db_path, "UPDATE downloads SET status = 'running' WHERE source_id = 'm7'")
+        busy = client.post("/api/matches/m7/unqueue", headers=headers)
+        assert busy.status_code == 409, busy.text
+        con = sqlite3.connect(db_path)
+        try:
+            assert (
+                con.execute("SELECT count(*) FROM downloads WHERE source_id = 'm7'").fetchone()[0]
+                == 1
+            )
+        finally:
+            con.close()
+        _db(db_path, "UPDATE downloads SET status = 'queued' WHERE source_id = 'm7'")
         unqueued = client.post("/api/matches/m7/unqueue", headers=headers)
         assert unqueued.status_code == 200, unqueued.text
         removed = unqueued.json()["removed"]

@@ -389,7 +389,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                           />
                           <button
                             type="button"
-                            className="linkish"
+                            className="btn sm"
                             disabled={!t.url}
                             title={
                               !t.url
@@ -538,7 +538,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                         />{" "}
                         <button
                           type="button"
-                          className="linkish status-failed"
+                          className="btn sm status-failed"
                           title={`Retry using ${sourceSelectionText(settings.data, pickOf(t.id), true)} · ${jobDetail(job)}`}
                           aria-label={`Retry ${t.title} using ${sourceSelectionText(settings.data, pickOf(t.id), true)}`}
                           onClick={() => {
