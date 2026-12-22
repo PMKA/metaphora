@@ -78,6 +78,11 @@ class Track(Base):
     title: Mapped[str] = mapped_column(String(500))
     artists: Mapped[list[Any]] = mapped_column(JSON, default=list)
     album: Mapped[str] = mapped_column(String(500), default="")
+    album_artist: Mapped[str | None] = mapped_column(String(500))
+    album_date: Mapped[str | None] = mapped_column(String(32))
+    album_total: Mapped[int | None] = mapped_column(Integer)
+    track_number: Mapped[int | None] = mapped_column(Integer)
+    disc_number: Mapped[int | None] = mapped_column(Integer)
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     isrc: Mapped[str | None] = mapped_column(String(32), index=True)
     url: Mapped[str | None] = mapped_column(String(500))
@@ -130,3 +135,70 @@ class Import(Base):
     title: Mapped[str] = mapped_column(String(500), default="")
     status: Mapped[str] = mapped_column(String(16))
     message: Mapped[str] = mapped_column(Text, default="")
+
+
+class Download(Base):
+    """A track queued for download from a provider (Tidal or Spotify).
+
+    Rows are keyed by ``(source_id, source)`` so the same Spotify track can have
+    a Tidal attempt and a fallback Spotify attempt. Files land in the import
+    inbox, so the existing importer files them into the library and the next
+    sync slots them into their playlists.
+    """
+
+    __tablename__ = "downloads"
+    source_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    source: Mapped[str] = mapped_column(
+        String(16), primary_key=True, default="spotify", server_default="spotify", index=True
+    )
+    url: Mapped[str] = mapped_column(String(500))
+    title: Mapped[str] = mapped_column(String(500))
+    artists: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    quality: Mapped[str] = mapped_column(String(16), default="flac")
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    file_name: Mapped[str | None] = mapped_column(String(1000))
+    bytes_done: Mapped[int | None] = mapped_column(Integer)
+    bytes_total_est: Mapped[int | None] = mapped_column(Integer)
+    bitrate: Mapped[int | None] = mapped_column(Integer)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    provider_id: Mapped[str | None] = mapped_column(String(200))
+    matched_by: Mapped[str | None] = mapped_column(String(16))
+    match_score: Mapped[float | None] = mapped_column()
+    matched_label: Mapped[str | None] = mapped_column(String(500))
+
+
+class User(Base):
+    """A UI/API user: password hash, encrypted TOTP secret and hashed recovery codes."""
+
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(100), unique=True)
+    password_hash: Mapped[str] = mapped_column(Text)
+    totp_secret: Mapped[str] = mapped_column(Text)
+    recovery_codes: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class Session(Base):
+    """A browser session; the cookie holds the token, only its hash is stored."""
+
+    __tablename__ = "sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    csrf_token: Mapped[str] = mapped_column(String(64))
+    pending: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+
+class Setting(Base):
+    """UI-managed settings that override env values; secrets are encrypted."""
+
+    __tablename__ = "settings"
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)

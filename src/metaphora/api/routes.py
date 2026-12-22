@@ -2,21 +2,41 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from typing import Annotated
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
 
 from metaphora import __version__
+from metaphora.acquire.download import Downloader
 from metaphora.acquire.lidarr import LidarrError
 from metaphora.acquire.links import store_links
+from metaphora.acquire.tidal import TidalError, TidalStatus
 from metaphora.api import schemas as S
+from metaphora.api.session import (
+    clear_session_cookie,
+    cookie_token,
+    is_secure,
+    set_session_cookie,
+)
+from metaphora.core.auth import PENDING_MINUTES, SESSION_DAYS
 from metaphora.core.http import HttpError
 from metaphora.core.models import SourceTrack
 from metaphora.core.schedule import Schedule, ScheduleError, Scheduler
-from metaphora.db.tables import Import, Override, Playlist, PlaylistTrack, Run, Track
+from metaphora.db.tables import (
+    Download,
+    Import,
+    Override,
+    Playlist,
+    PlaylistTrack,
+    Run,
+    Track,
+    User,
+)
+from metaphora.security import totp_uri
 from metaphora.services import Services
 from metaphora.sources.spotify import NotConnected, SpotifySource
 
@@ -67,6 +87,7 @@ async def status(svc: Svc) -> S.Status:
             current_run=eng.current_run if eng else None,
             progress=S.SyncProgress(**eng.progress) if eng and eng.progress else None,
             schedule=await _schedule_out(svc) if svc.scheduler else None,
+            cooldown_until=await eng.cooldown_until() if eng else None,
         ),
         import_enabled=svc.importer is not None,
         lidarr_enabled=svc.lidarr is not None,
@@ -372,7 +393,8 @@ async def start_sync(svc: Svc, body: S.SyncRequest | None = None) -> dict[str, b
     if svc.engine.running:
         raise HTTPException(409, "A sync is already running.")
     only = set(body.playlists) if body and body.playlists else None
-    task: asyncio.Task[object] = asyncio.create_task(svc.run_sync("manual", only))
+    offline = bool(body and body.offline)
+    task: asyncio.Task[object] = asyncio.create_task(svc.run_sync("manual", only, offline))
     _background.add(task)
     task.add_done_callback(_background.discard)
     await asyncio.sleep(0.05)
@@ -434,3 +456,577 @@ async def lidarr_want(body: S.LidarrWant, svc: Svc) -> dict[str, str]:
         return {"message": await svc.lidarr.want_album(body.artist, body.album)}
     except (LidarrError, HttpError) as exc:
         raise HTTPException(502, str(exc)) from exc
+
+
+# -- Spotify downloads ---------------------------------------------------------
+
+
+def _downloader(svc: Services) -> Downloader:
+    if svc.downloader is None:
+        raise HTTPException(
+            400, "Downloads are not enabled: set METAPHORA_INBOX_DIR and METAPHORA_LIBRARY_DIR."
+        )
+    return svc.downloader
+
+
+@router.get("/downloads", response_model=list[S.DownloadOut])
+async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
+    cap = min(limit, 500)
+    if svc.downloader is not None:
+        rows: list[Download] = await svc.downloader.jobs(limit=cap)
+    else:
+        async with svc.db.session() as s:
+            rows = list(
+                (
+                    await s.scalars(
+                        select(Download).order_by(Download.updated_at.desc()).limit(cap)
+                    )
+                ).all()
+            )
+    dest_by_name: dict[str, str] = {}
+    names = [r.file_name for r in rows if r.file_name]
+    if names:
+        async with svc.db.session() as s:
+            imports = (
+                await s.scalars(
+                    select(Import).where(Import.file_name.in_(names)).order_by(Import.id)
+                )
+            ).all()
+        for imp in imports:
+            if imp.dest_path:
+                dest_by_name[imp.file_name] = imp.dest_path
+    return [
+        S.DownloadOut(
+            id=r.source_id,
+            source=r.source,
+            title=r.title,
+            artists=list(r.artists or []),
+            quality=r.quality,
+            status=r.status,
+            error=r.error,
+            file_name=r.file_name,
+            bytes_done=r.bytes_done,
+            bytes_total_est=r.bytes_total_est,
+            bitrate=r.bitrate,
+            started_at=r.started_at,
+            dest_path=dest_by_name.get(r.file_name) if r.file_name else None,
+            provider_id=r.provider_id,
+            matched_by=r.matched_by,
+            match_score=r.match_score,
+            matched_label=r.matched_label,
+            created_at=r.created_at,
+            updated_at=r.updated_at,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/downloads/preview", response_model=list[S.DownloadPreviewOut])
+async def preview_downloads(body: S.DownloadPreviewIn, svc: Svc) -> list[S.DownloadPreviewOut]:
+    """Resolve tracks on Tidal without downloading or queuing anything."""
+    if svc.tidal is None:
+        raise HTTPException(400, "Tidal is not configured")
+    if not body.track_ids:
+        raise HTTPException(400, "Give at least one track id")
+    async with svc.db.session() as s:
+        rows = (
+            (await s.execute(select(Track).where(Track.source_id.in_(body.track_ids))))
+            .scalars()
+            .all()
+        )
+        tracks = {t.source_id: t for t in rows}
+        jobs = (
+            await s.scalars(select(Download).where(Download.source_id.in_(body.track_ids)))
+        ).all()
+    by_track: dict[str, list[Download]] = {}
+    for job in jobs:
+        by_track.setdefault(job.source_id, []).append(job)
+    out: list[S.DownloadPreviewOut] = []
+    for track_id in body.track_ids:
+        t = tracks.get(track_id)
+        if t is None:
+            continue
+        base = S.DownloadPreviewOut(
+            id=t.source_id,
+            title=t.title,
+            artists=list(t.artists or []),
+            album=t.album or "",
+            duration_ms=t.duration_ms,
+            isrc=t.isrc,
+            decision="error",
+            reason="",
+        )
+        existing = by_track.get(track_id, [])
+        active = [j for j in existing if j.status in ("queued", "running", "done")]
+        if t.target_id is not None:
+            out.append(base.model_copy(update={"decision": "already_in_library"}))
+            continue
+        if active:
+            j = active[0]
+            out.append(
+                base.model_copy(
+                    update={
+                        "decision": "duplicate_job",
+                        "reason": f"Already {j.status} via {j.source}",
+                    }
+                )
+            )
+            continue
+        try:
+            outcome = await svc.tidal.resolve(t)
+        except TidalError as exc:
+            out.append(base.model_copy(update={"decision": "error", "reason": str(exc)}))
+            continue
+        if outcome.status == "matched" and outcome.match is not None:
+            match = outcome.match
+            out.append(
+                base.model_copy(
+                    update={
+                        "decision": "match",
+                        "tidal": S.TidalMatchOut(
+                            provider_id=match.provider_id,
+                            title=match.track.title,
+                            artist=match.track.artist,
+                            album=match.track.album,
+                            duration_s=match.track.duration_s,
+                            isrc=match.track.isrc,
+                            method=match.method,
+                            score=match.score,
+                            label=match.label,
+                        ),
+                    }
+                )
+            )
+        else:
+            out.append(
+                base.model_copy(update={"decision": outcome.status, "reason": outcome.reason})
+            )
+    return out
+
+
+@router.post("/downloads", status_code=202)
+async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
+    dl = _downloader(svc)
+    ids: list[str] = list(body.track_ids or [])
+    if body.playlist_ids:
+        async with svc.db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(PlaylistTrack.track_id)
+                        .join(Track, Track.source_id == PlaylistTrack.track_id)
+                        .where(
+                            PlaylistTrack.playlist_id.in_(body.playlist_ids),
+                            Track.target_id.is_(None),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        ids.extend(rows)
+    if not ids and not body.track_ids and not body.playlist_ids:
+        async with svc.db.session() as s:
+            ids = list(
+                (
+                    await s.execute(
+                        select(Track.source_id).where(
+                            Track.target_id.is_(None), Track.url.is_not(None)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+    if not ids:
+        return {"queued": 0}
+    return {"queued": await dl.enqueue(ids, quality=body.quality, retry=body.retry)}
+
+
+@router.get("/downloads/settings", response_model=S.DownloadSettingsOut)
+async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
+    from metaphora.acquire.download import QUALITIES
+
+    dl = svc.downloader
+    s = svc.settings
+    tidal_status: TidalStatus
+    if svc.tidal is not None:
+        tidal_status = await svc.tidal.status()
+    else:
+        tidal_status = TidalStatus(
+            "missing_binary", False, False, False, False, detail="Tidal is not configured"
+        )
+    sources = await dl.source_order() if dl else s.download_source_order
+    tidal_enabled = await dl.tidal_enabled() if dl else s.tidal_enabled
+    spotify_enabled = await dl.spotify_enabled() if dl else s.spotify_download_enabled
+    tidal_quality = await dl.tidal_quality() if dl else s.tidal_quality
+    tidal_paused = await dl.paused_until("tidal") if dl else None
+    spotify_paused = await dl.paused_until("spotify") if dl else None
+    legacy_paused = max((p for p in (tidal_paused, spotify_paused) if p is not None), default=None)
+    spotify_healthy = dl.healthy() if dl else False
+    tidal_healthy = tidal_status.healthy and tidal_paused is None
+    return S.DownloadSettingsOut(
+        quality=await dl.current_quality() if dl else s.download_quality,
+        auto=await dl.auto_enabled() if dl else s.download_auto,
+        enabled=s.download_enabled,
+        healthy=spotify_healthy,
+        qualities=list(QUALITIES),
+        workers=await dl.current_workers() if dl else s.download_workers,
+        max_auto=await dl.current_auto_limit() if dl else s.download_auto_limit,
+        gap_seconds=s.download_gap_seconds,
+        paused_until=legacy_paused,
+        sources=sources,
+        spotify_enabled=spotify_enabled,
+        tidal_enabled=tidal_enabled,
+        tidal_quality=tidal_quality,
+        tidal_hourly_cap=s.tidal_hourly_cap,
+        tidal=S.TidalStatusOut(
+            enabled=tidal_enabled,
+            healthy=tidal_healthy,
+            paused_until=tidal_paused,
+            configured=tidal_status.configured,
+            signed_in=tidal_status.signed_in,
+            expired=tidal_status.expired,
+            binary=tidal_status.binary,
+            status=tidal_status.status,
+            detail=tidal_status.detail,
+            account=tidal_status.account,
+            country=tidal_status.country,
+            quality=tidal_quality,
+        ),
+        spotify=S.SpotifyStatusOut(
+            enabled=spotify_enabled,
+            healthy=spotify_healthy and spotify_paused is None,
+            paused_until=spotify_paused,
+        ),
+    )
+
+
+@router.put("/downloads/settings", response_model=S.DownloadSettingsOut)
+async def put_download_settings(body: S.DownloadSettingsIn, svc: Svc) -> S.DownloadSettingsOut:
+    dl = _downloader(svc)
+    if body.quality is not None:
+        await dl.set_quality(body.quality)
+    if body.auto is not None:
+        await dl.set_auto(body.auto)
+    if body.workers is not None:
+        await dl.set_workers(body.workers)
+    if body.max_auto is not None:
+        await dl.set_auto_limit(body.max_auto)
+    if body.sources is not None:
+        try:
+            await dl.set_source_order(list(body.sources))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if body.spotify_enabled is not None:
+        await dl.set_spotify_enabled(body.spotify_enabled)
+    if body.tidal_enabled is not None:
+        await dl.set_tidal_enabled(body.tidal_enabled)
+    if body.tidal_quality is not None:
+        await dl.set_tidal_quality(body.tidal_quality)
+    return await download_settings(svc)
+
+
+@router.post("/downloads/tidal/test", response_model=S.TidalTestOut)
+async def test_tidal_connection(svc: Svc) -> S.TidalTestOut:
+    if svc.tidal is None:
+        raise HTTPException(400, "Tidal is not configured")
+    ok, status, detail = await svc.tidal.test_connection()
+    return S.TidalTestOut(
+        ok=ok,
+        status=status.status,
+        detail=detail,
+        account=status.account,
+        country=status.country,
+    )
+
+
+# -- Browser auth: setup, login, TOTP ------------------------------------------
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+def _throttle_key(request: Request, username: str) -> str:
+    return f"{_client_ip(request)}:{username.strip().casefold()}"
+
+
+async def _user_from_session(svc: Services, user_id: int) -> User | None:
+    async with svc.db.session() as s:
+        return await s.get(User, user_id)
+
+
+@router.get("/auth/state", response_model=S.AuthState)
+async def auth_state(request: Request, svc: Svc) -> S.AuthState:
+    has_users = await svc.auth.has_users()
+    session = await svc.auth.get_session(cookie_token(request))
+    if session is not None:
+        user = await _user_from_session(svc, session.user_id)
+        if user is not None:
+            if session.pending:
+                return S.AuthState(
+                    needs_setup=False,
+                    authenticated=False,
+                    pending_totp=True,
+                    username=user.username,
+                    csrf_token=session.csrf_token,
+                    enrolled=bool(user.recovery_codes),
+                )
+            return S.AuthState(
+                needs_setup=False,
+                authenticated=True,
+                username=user.username,
+                csrf_token=session.csrf_token,
+                enrolled=bool(user.recovery_codes),
+            )
+    return S.AuthState(needs_setup=not has_users, authenticated=False)
+
+
+@router.post("/auth/setup", response_model=S.SetupOut)
+async def auth_setup(request: Request, response: Response, body: S.SetupIn, svc: Svc) -> S.SetupOut:
+    if await svc.auth.has_users():
+        raise HTTPException(400, "Setup has already been completed. Sign in instead.")
+    try:
+        user, secret = await svc.auth.setup(body.token, body.username, body.password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    token, session = await svc.auth.create_session(user.id, pending=True)
+    set_session_cookie(response, token, PENDING_MINUTES * 60, is_secure(request))
+    return S.SetupOut(
+        csrf_token=session.csrf_token,
+        totp_secret=secret,
+        otpauth_uri=totp_uri(user.username, secret),
+    )
+
+
+@router.get("/auth/setup/totp-secret", response_model=S.TotpSecretOut)
+async def auth_setup_totp_secret(request: Request, svc: Svc) -> S.TotpSecretOut:
+    session = await svc.auth.get_session(cookie_token(request))
+    if session is None or not session.pending:
+        raise HTTPException(401, "Sign in again")
+    csrf = request.headers.get("X-CSRF-Token", "")
+    if not csrf or not secrets.compare_digest(csrf, session.csrf_token):
+        raise HTTPException(403, "Bad CSRF token")
+    user = await _user_from_session(svc, session.user_id)
+    if user is None:
+        raise HTTPException(401, "Sign in again")
+    if user.recovery_codes:
+        raise HTTPException(400, "Enrolment is already complete")
+    secret = svc.auth.user_totp_secret(user)
+    if secret is None:
+        raise HTTPException(400, "TOTP secret is unreadable; reset the user")
+    return S.TotpSecretOut(
+        username=user.username, totp_secret=secret, otpauth_uri=totp_uri(user.username, secret)
+    )
+
+
+@router.post("/auth/login", response_model=S.LoginOut)
+async def auth_login(request: Request, response: Response, body: S.LoginIn, svc: Svc) -> S.LoginOut:
+    if not await svc.auth.has_users():
+        raise HTTPException(400, "No user yet. Use the first-run setup token.")
+    key = _throttle_key(request, body.username)
+    user = await svc.auth.authenticate_password(body.username, body.password)
+    if user is None:
+        await svc.auth.failed_attempt(key)
+        raise HTTPException(401, "Wrong username or password")
+    svc.auth.clear_failures(key)
+    old = cookie_token(request)
+    if old:
+        await svc.auth.delete_session(old)
+    token, session = await svc.auth.create_session(user.id, pending=True)
+    set_session_cookie(response, token, PENDING_MINUTES * 60, is_secure(request))
+    return S.LoginOut(csrf_token=session.csrf_token)
+
+
+@router.post("/auth/login/totp", response_model=S.TotpOut)
+async def auth_login_totp(
+    request: Request, response: Response, body: S.TotpIn, svc: Svc
+) -> S.TotpOut:
+    current = cookie_token(request)
+    session = await svc.auth.get_session(current)
+    if session is None or not session.pending or current is None:
+        raise HTTPException(401, "Sign in again")
+    csrf = request.headers.get("X-CSRF-Token", "")
+    if not csrf or not secrets.compare_digest(csrf, session.csrf_token):
+        raise HTTPException(403, "Bad CSRF token")
+    user = await _user_from_session(svc, session.user_id)
+    if user is None:
+        raise HTTPException(401, "Sign in again")
+    key = _throttle_key(request, user.username)
+    ok, codes = await svc.auth.confirm_second_factor(user, body.code)
+    if not ok:
+        await svc.auth.failed_attempt(key)
+        raise HTTPException(401, "Invalid authentication code")
+    svc.auth.clear_failures(key)
+    fresh_user = await _user_from_session(svc, user.id) or user
+    token, new_session = await svc.auth.rotate_session(current, user.id, pending=False)
+    set_session_cookie(response, token, SESSION_DAYS * 86400, is_secure(request))
+    return S.TotpOut(
+        csrf_token=new_session.csrf_token,
+        username=user.username,
+        recovery_codes=codes,
+        recovery_codes_left=len(fresh_user.recovery_codes or []),
+    )
+
+
+@router.post("/auth/logout", status_code=204)
+async def auth_logout(request: Request, svc: Svc) -> Response:
+    await svc.auth.delete_session(cookie_token(request))
+    out = Response(status_code=204)
+    clear_session_cookie(out, is_secure(request))
+    return out
+
+
+# -- Account -------------------------------------------------------------------
+
+
+async def _current_user(request: Request, svc: Svc) -> User:
+    session = getattr(request.state, "session", None)
+    if session is None:
+        raise HTTPException(401, "Sign in")
+    user = await _user_from_session(svc, int(session.user_id))
+    if user is None:
+        raise HTTPException(401, "Sign in")
+    return user
+
+
+@router.get("/account", response_model=S.AccountOut)
+async def account(request: Request, svc: Svc) -> S.AccountOut:
+    user = await _current_user(request, svc)
+    return S.AccountOut(
+        username=user.username,
+        recovery_codes_left=len(user.recovery_codes or []),
+        created_at=user.created_at,
+    )
+
+
+@router.post("/account/password", status_code=204)
+async def account_password(request: Request, body: S.PasswordIn, svc: Svc) -> Response:
+    user = await _current_user(request, svc)
+    key = _throttle_key(request, user.username)
+    try:
+        ok = await svc.auth.change_password(user, body.current_password, body.new_password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not ok:
+        await svc.auth.failed_attempt(key)
+        raise HTTPException(400, "Current password is wrong")
+    svc.auth.clear_failures(key)
+    keep = getattr(request.state, "session_token", "")
+    if keep:
+        await svc.auth.delete_other_sessions(user.id, keep)
+    return Response(status_code=204)
+
+
+@router.post("/account/totp/reset", response_model=S.TotpSecretOut)
+async def account_totp_reset(request: Request, body: S.PasswordOnlyIn, svc: Svc) -> S.TotpSecretOut:
+    user = await _current_user(request, svc)
+    secret = await svc.auth.reset_totp(user, body.password)
+    if secret is None:
+        await svc.auth.failed_attempt(_throttle_key(request, user.username))
+        raise HTTPException(400, "Password is wrong")
+    return S.TotpSecretOut(
+        username=user.username, totp_secret=secret, otpauth_uri=totp_uri(user.username, secret)
+    )
+
+
+@router.post("/account/totp/confirm", response_model=S.RecoveryCodesOut)
+async def account_totp_confirm(request: Request, body: S.TotpIn, svc: Svc) -> S.RecoveryCodesOut:
+    user = await _current_user(request, svc)
+    codes = await svc.auth.confirm_totp_setup(user, body.code)
+    if codes is None:
+        await svc.auth.failed_attempt(_throttle_key(request, user.username))
+        raise HTTPException(400, "Invalid authentication code")
+    svc.auth.clear_failures(_throttle_key(request, user.username))
+    return S.RecoveryCodesOut(recovery_codes=codes)
+
+
+@router.post("/account/recovery-codes", response_model=S.RecoveryCodesOut)
+async def account_recovery_codes(
+    request: Request, body: S.PasswordOnlyIn, svc: Svc
+) -> S.RecoveryCodesOut:
+    user = await _current_user(request, svc)
+    codes = await svc.auth.regenerate_recovery_codes(user, body.password)
+    if codes is None:
+        await svc.auth.failed_attempt(_throttle_key(request, user.username))
+        raise HTTPException(400, "Password is wrong")
+    return S.RecoveryCodesOut(recovery_codes=codes)
+
+
+# -- UI-managed settings -------------------------------------------------------
+
+
+async def _settings_out(svc: Services) -> S.SettingsOut:
+    s = svc.settings
+    tidal_status = await svc.tidal.status() if svc.tidal is not None else None
+    return S.SettingsOut(
+        spotify_client_id=s.spotify_client_id,
+        navidrome_url=s.navidrome_url,
+        navidrome_user=s.navidrome_user,
+        navidrome_password_set=bool(s.navidrome_password),
+        secret_key_source=svc.secret_key_source,
+        import_layout=s.import_layout,
+        import_multidisc=s.import_multidisc,
+        import_subdir=s.import_subdir,
+        import_nd_dedup=s.import_nd_dedup,
+        tidal_status=tidal_status.status if tidal_status else "missing_binary",
+        tidal_signed_in=bool(tidal_status and tidal_status.signed_in),
+        tidal_account=tidal_status.account if tidal_status else None,
+        tidal_country=tidal_status.country if tidal_status else None,
+    )
+
+
+@router.get("/settings", response_model=S.SettingsOut)
+async def get_settings(svc: Svc) -> S.SettingsOut:
+    return await _settings_out(svc)
+
+
+@router.put("/settings", response_model=S.SettingsOut)
+async def put_settings(body: S.SettingsIn, svc: Svc) -> S.SettingsOut:
+    data = body.model_dump(exclude_unset=True)
+    for key, raw in data.items():
+        if raw is None:
+            continue
+        if key == "import_nd_dedup":
+            assert isinstance(raw, bool)
+            await svc.settings_store.set(key, "true" if raw else "false")
+            continue
+        assert isinstance(raw, str)
+        value = raw if key == "navidrome_password" else raw.strip()
+        if key == "import_layout" and not value:
+            raise HTTPException(400, "Layout cannot be empty")
+        await svc.settings_store.set(key, value)
+    await svc.reload_settings()
+    return await _settings_out(svc)
+
+
+@router.post("/settings/import-preview", response_model=S.ImportPreviewOut)
+async def import_preview(body: S.ImportPreviewIn, svc: Svc) -> S.ImportPreviewOut:
+    from pathlib import Path
+
+    from metaphora.acquire.inbox import destination
+    from metaphora.acquire.tags import FileTags
+
+    s = svc.settings
+    layout = (body.layout if body.layout is not None else s.import_layout).strip()
+    if not layout:
+        raise HTTPException(400, "Layout cannot be empty")
+    multidisc = body.multidisc or s.import_multidisc
+    subdir = body.subdir if body.subdir is not None else s.import_subdir
+    sample = FileTags(
+        title="Beware of Dogs",
+        artist="Florence + The Machine",
+        album_artist="Florence + The Machine",
+        album="Beware of the Dogs",
+        track=3,
+        disc=2 if multidisc == "subfolder" else 1,
+        year="2019",
+    )
+    dest = destination(
+        Path(""), subdir.strip(), sample, ".flac", layout=layout, multidisc=multidisc, reuse=False
+    )
+    return S.ImportPreviewOut(path=dest.as_posix())

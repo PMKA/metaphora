@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import logging
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -13,12 +12,24 @@ from fastapi.staticfiles import StaticFiles
 
 from metaphora import __version__
 from metaphora.api.routes import router
+from metaphora.api.session import cookie_token
 from metaphora.config import Settings
 from metaphora.services import Services
 
 log = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-OPEN_PATHS = ("/api/health",)
+OPEN_API_PATHS = frozenset(
+    {
+        "/api/health",
+        "/api/auth/state",
+        "/api/auth/setup",
+        "/api/auth/setup/totp-secret",
+        "/api/auth/login",
+        "/api/auth/login/totp",
+        "/api/auth/logout",
+    }
+)
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -45,28 +56,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.include_router(router)
 
-    if settings.ui_password:
-        expected = settings.ui_password.get_secret_value()
-
-        @app.middleware("http")
-        async def basic_auth(
-            request: Request, call_next: Callable[[Request], Awaitable[Response]]
-        ) -> Response:
-            if request.url.path in OPEN_PATHS:
-                return await call_next(request)
-            header = request.headers.get("Authorization", "")
-            if header.startswith("Basic "):
-                try:
-                    _user, _, pw = base64.b64decode(header[6:]).decode().partition(":")
-                except ValueError:
-                    pw = ""
-                if secrets.compare_digest(pw.encode(), expected.encode()):
-                    return await call_next(request)
-            return JSONResponse(
-                {"detail": "Sign in"},
-                status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="Metaphora"'},
-            )
+    @app.middleware("http")
+    async def session_auth(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        path = request.url.path
+        if not path.startswith("/api") or path in OPEN_API_PATHS:
+            return await call_next(request)
+        svc: Services | None = getattr(request.app.state, "services", None)
+        if svc is None:
+            return JSONResponse({"detail": "Starting"}, status_code=503)
+        token = cookie_token(request)
+        session = await svc.auth.get_session(token)
+        if session is None or session.pending:
+            return JSONResponse({"detail": "Sign in"}, status_code=401)
+        if request.method not in SAFE_METHODS:
+            csrf = request.headers.get("X-CSRF-Token", "")
+            if not csrf or not secrets.compare_digest(csrf, session.csrf_token):
+                return JSONResponse({"detail": "Bad CSRF token"}, status_code=403)
+        request.state.session = session
+        request.state.session_token = token or ""
+        return await call_next(request)
 
     if WEB_DIR.is_dir():
         app.mount("/assets", StaticFiles(directory=WEB_DIR / "assets"), name="assets")

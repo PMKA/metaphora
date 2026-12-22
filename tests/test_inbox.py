@@ -46,9 +46,11 @@ async def test_imports_tagged_file_atomically(db: Database, tmp_path: Path) -> N
     async with db.session() as s:
         s.add(Track(source_id="sp1", title="Song: One", artists=["Band"], isrc="GBX123"))
     calls: list[int] = []
+    imported_ids: list[str] = []
 
-    async def after(n: int) -> None:
+    async def after(n: int, ids: list[str]) -> None:
         calls.append(n)
+        imported_ids.extend(ids)
 
     imp = InboxImporter(db, inbox, library, settle_seconds=0, after_import=after)
     assert await settle(imp) == 1
@@ -59,6 +61,7 @@ async def test_imports_tagged_file_atomically(db: Database, tmp_path: Path) -> N
     tags = read_tags(dest)
     assert tags and tags.isrc == "GBX123"
     assert calls == [1]
+    assert imported_ids == ["sp1"]
     async with db.session() as s:
         rows = (await s.scalars(select(Import))).all()
         assert [r.status for r in rows] == ["imported"]

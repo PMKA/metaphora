@@ -26,7 +26,15 @@ It's a single small container with a web UI, a SQLite database and no other serv
    `Album Artist/Album (Year)/NN Title.ext` by atomic rename, Navidrome is asked to rescan,
    and the playlists are matched again.
 
-Metaphora does not download audio from Spotify or any streaming service.
+Metaphora can also download missing tracks itself and drop them into the import inbox, where they are tagged, filed and slotted into their playlists automatically. Tidal is tried first through the `tiddl` CLI (real FLAC only; a download is verified against the Spotify track's title, artist, duration and ISRC before it is filed), with the bundled spotify-lossless binary as the optional second source. Only one provider is tried per track until it refuses (`no match`, `not found` or no FLAC), then the next enabled source gets a turn; duplicate Tidal tracks are downloaded once. `POST /api/downloads/preview` resolves a list of tracks on Tidal without downloading anything, and `scripts/tidal_coverage.py` does the same for a CSV with a detail sidecar so matches can be reviewed before a batch is queued.
+
+## Sign-in and first-run setup
+
+On first start the log prints a one-time, short-lived setup token (only while no user exists). Open the UI, enter that token and create the admin account, enrol an authenticator app (TOTP, 6 digits / 30 s), and save the recovery codes shown once. After that, sign-in is password + TOTP, with a session cookie, CSRF protection and logout on the Account tab; there is no HTTP Basic auth any more. The Account tab also changes the password and resets the authenticator or recovery codes.
+
+Spotify and Navidrome credentials can be entered in the Setup tab (stored in the database, secrets encrypted with `METAPHORA_SECRET_KEY`); environment variables still work as a default. Blank env values are ignored. If the key is lost, stored credentials simply need re-entering; the library and database are untouched. The Setup tab also edits the import filing layout, multi-disc mode, optional subfolder and Navidrome dedup, with a live path preview (the inbox/library mount paths themselves stay in the container environment).
+
+The Setup tab shows the read-only **Tidal downloads** status (signed in, not signed in, expired, or tiddl missing) with a **Test connection** button, plus the download-source toggles and Tidal quality (High = 16/44.1 FLAC default, Max = up to 24/192 opt-in). There are no Tidal login fields: sign in once from the container CLI with `docker exec -it metaphora sh -c 'TIDDL_PATH=/data/tiddl tiddl auth login'` (opens a link.tidal.com address and emails a code). The session lives only in `auth.json` under `TIDDL_PATH`; Metaphora never stores or logs the token.
 
 ## Quick start
 
@@ -85,7 +93,16 @@ All settings are environment variables with the `METAPHORA_` prefix (or lines in
 | `IMPORT_SETTLE_SECONDS` | `20` | How long a file must stop changing before import |
 | `IMPORT_DELETE_DUPLICATES` | `false` | Delete inbox files already in the library (otherwise parked in `_duplicates`) |
 | `STORE_LINKS` | Qobuz, Bandcamp, 7digital | JSON object of name to URL template with `{query}` |
-| `UI_PASSWORD` | | Ask for a password (basic auth) |
+| `SECRET_KEY` | generated in `/data/secret.key` | Encrypts UI-managed credentials and TOTP seeds; losing it only means re-entering credentials |
+| `DOWNLOAD_ENABLED` | `true` | Master switch for downloading missing tracks |
+| `DOWNLOAD_SOURCES` | `tidal,spotify` | Provider order; unknown names ignored |
+| `TIDAL_ENABLED` / `DOWNLOAD_SPOTIFY_ENABLED` | `true` / `true` | Per-source enable switches (UI overrides these) |
+| `TIDAL_QUALITY` | `high` | `high` = FLAC 16/44.1, `max` = up to 24/192 when offered |
+| `TIDDL_PATH` | `$TIDDL_PATH`, else `{DATA_DIR}/tiddl` | tiddl config dir (`auth.json`, `config.toml`) |
+| `TIDAL_COUNTRY` | session country | Override the Tidal country code |
+| `TIDAL_HOURLY_CAP` | `100` | Soft cap on Tidal download attempts per hour |
+| `TIDAL_GAP_SECONDS` | `5` | Minimum gap between Tidal download jobs (one Tidal job at a time) |
+| `DOWNLOAD_PROXY` | | Proxy passed to tiddl as `HTTPS_PROXY` and used for Tidal API calls |
 | `LIDARR_URL` / `LIDARR_API_KEY` / `LIDARR_ROOT_FOLDER` | | Optional Lidarr hand-off |
 | `DATA_DIR` | `/data` | Database location |
 

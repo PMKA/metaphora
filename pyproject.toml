@@ -16,6 +16,7 @@ dependencies = [
   "rapidfuzz>=3.10",
   "mutagen>=1.47",
   "tzdata>=2024.1",
+  "cryptography>=51.0.1",
 ]
 
 [project.scripts]

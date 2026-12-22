@@ -5,21 +5,28 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 import httpx
 from sqlalchemy import func, select
 
+from metaphora.acquire.download import Downloader
 from metaphora.acquire.inbox import InboxImporter
 from metaphora.acquire.lidarr import LidarrClient
+from metaphora.acquire.tags import FileTags
+from metaphora.acquire.tidal import TidalFetcher
 from metaphora.config import Settings
+from metaphora.core.auth import AuthService
 from metaphora.core.http import new_client
-from metaphora.core.matching import MatcherConfig
+from metaphora.core.matching import MatcherConfig, artist_keys, clean_title
 from metaphora.core.plugins import PluginContext, Source, Target, load_source, load_target
 from metaphora.core.schedule import Scheduler
+from metaphora.core.settings_store import SettingsStore, env_defaults
 from metaphora.core.sync import AlreadyRunning, SyncEngine
 from metaphora.db.engine import Database, DbKeyValueStore, migrate
-from metaphora.db.tables import Run
+from metaphora.db.tables import Playlist, PlaylistTrack, Run, Track, utcnow
+from metaphora.security import SecretBox, resolve_secret_key
 
 log = logging.getLogger(__name__)
 
@@ -29,10 +36,16 @@ class Services:
         self.settings = settings
         self.db: Database
         self.http: httpx.AsyncClient
+        self.auth: AuthService
+        self.settings_store: SettingsStore
+        self.secret_key_source = "file"
+        self._env_defaults: dict[str, str] = {}
         self.source: Source | None = None
         self.target: Target | None = None
         self.engine: SyncEngine | None = None
         self.importer: InboxImporter | None = None
+        self.downloader: Downloader | None = None
+        self.tidal: TidalFetcher | None = None
         self.lidarr: LidarrClient | None = None
         self.scheduler: Scheduler | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -42,7 +55,79 @@ class Services:
         s = self.settings
         await asyncio.to_thread(migrate, s.db_path)
         self.db = Database(s.db_path)
+        await self._fail_interrupted_runs()
         self.http = new_client()
+        self._env_defaults = env_defaults(s)
+        key_text, self.secret_key_source = resolve_secret_key(
+            s.secret_key.get_secret_value() if s.secret_key else None, s.data_dir
+        )
+        box = SecretBox(key_text)
+        self.settings_store = SettingsStore(self.db, box, self._env_defaults)
+        await self.settings_store.apply(s)
+        self.auth = AuthService(self.db, box)
+        await self.auth.ensure_setup_token()
+        self._load_plugins()
+        self.scheduler = Scheduler(
+            DbKeyValueStore(self.db, prefix="app:"),
+            s.default_schedule(),
+            self._scheduled_sync,
+            self._last_started,
+        )
+        await self.scheduler.load()
+        self._tasks.append(asyncio.create_task(self.scheduler.run_forever(), name="scheduler"))
+        if s.sync_on_start:
+            self._tasks.append(asyncio.create_task(self._startup_sync(), name="startup-sync"))
+        elif self.engine is not None:
+            # Files filed while the app was down or rate-limited should show as in-library
+            # without asking Spotify for anything.
+            self._tasks.append(asyncio.create_task(self._startup_rematch(), name="startup-rematch"))
+        self.tidal = TidalFetcher(s)
+        if s.import_enabled:
+            assert s.inbox_dir and s.library_dir
+            dedup = self._navidrome_dedup()
+            self.importer = InboxImporter(
+                self.db,
+                s.inbox_dir,
+                s.library_dir,
+                subdir=s.import_subdir,
+                settle_seconds=s.import_settle_seconds,
+                delete_duplicates=s.import_delete_duplicates,
+                after_import=self._after_import,
+                layout=s.import_layout,
+                multidisc=s.import_multidisc,
+                dedup=dedup,
+            )
+            self._tasks.append(asyncio.create_task(self.importer.run(), name="inbox"))
+        if s.lidarr_enabled:
+            assert s.lidarr_url and s.lidarr_api_key and s.lidarr_root_folder
+            self.lidarr = LidarrClient(
+                self.http,
+                s.lidarr_url,
+                s.lidarr_api_key.get_secret_value(),
+                s.lidarr_root_folder,
+                s.lidarr_quality_profile_id,
+                s.lidarr_metadata_profile_id,
+            )
+        if s.download_enabled and s.inbox_dir is not None:
+            library_has = self._build_library_check()
+            self.downloader = Downloader(self.db, s, tidal=self.tidal, library_has=library_has)
+            if library_has is not None:
+                self.tidal.resolver.library_has = library_has
+            await self.downloader.start()
+
+    async def _fail_interrupted_runs(self) -> None:
+        """A run left 'running' by a previous process was interrupted; record that honestly."""
+        async with self.db.session() as s:
+            rows = list((await s.scalars(select(Run).where(Run.status == "running"))).all())
+            for row in rows:
+                row.status = "failed"
+                row.error = "interrupted by restart"
+                row.finished_at = utcnow()
+        if rows:
+            log.warning("Marked %d interrupted sync run(s) as failed.", len(rows))
+
+    def _load_plugins(self) -> None:
+        s = self.settings
         ctx = PluginContext(s, self.http, DbKeyValueStore(self.db, prefix="plugin:"))
         self.source = load_source(ctx)
         self.target = load_target(ctx)
@@ -58,42 +143,33 @@ class Services:
                 playlist_prefix=s.navidrome_playlist_prefix,
                 matcher_config=MatcherConfig(fuzzy_min_score=s.fuzzy_min_score),
             )
-            self.scheduler = Scheduler(
-                DbKeyValueStore(self.db, prefix="app:"),
-                s.default_schedule(),
-                self._scheduled_sync,
-                self._last_started,
-            )
-            await self.scheduler.load()
-            self._tasks.append(asyncio.create_task(self.scheduler.run_forever(), name="scheduler"))
-            if s.sync_on_start:
-                self._tasks.append(asyncio.create_task(self._startup_sync(), name="startup-sync"))
-        if s.import_enabled:
-            assert s.inbox_dir and s.library_dir
-            self.importer = InboxImporter(
-                self.db,
-                s.inbox_dir,
-                s.library_dir,
-                subdir=s.import_subdir,
-                settle_seconds=s.import_settle_seconds,
-                delete_duplicates=s.import_delete_duplicates,
-                after_import=self._after_import,
-            )
-            self._tasks.append(asyncio.create_task(self.importer.run(), name="inbox"))
-        if s.lidarr_enabled:
-            assert s.lidarr_url and s.lidarr_api_key and s.lidarr_root_folder
-            self.lidarr = LidarrClient(
-                self.http,
-                s.lidarr_url,
-                s.lidarr_api_key.get_secret_value(),
-                s.lidarr_root_folder,
-                s.lidarr_quality_profile_id,
-                s.lidarr_metadata_profile_id,
-            )
+        else:
+            self.engine = None
+        if self.importer is not None:
+            self.importer.dedup = self._navidrome_dedup()
+
+    async def reload_settings(self) -> None:
+        """Re-apply DB overrides over env defaults and reload plugins without a restart."""
+        await self.settings_store.apply(self.settings)
+        self._load_plugins()
+        if self.importer is not None:
+            s = self.settings
+            self.importer.layout = s.import_layout
+            self.importer.multidisc = s.import_multidisc
+            self.importer.subdir = s.import_subdir
+        if self.downloader is not None:
+            library_has = self._build_library_check()
+            self.downloader.library_has = library_has
+            if self.tidal is not None:
+                self.tidal.resolver.library_has = library_has
 
     async def stop(self) -> None:
         if self.importer:
             self.importer.stop()
+        if self.downloader:
+            await self.downloader.stop()
+        if self.tidal:
+            await self.tidal.close()
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
@@ -102,16 +178,79 @@ class Services:
         await self.http.aclose()
         await self.db.close()
 
-    async def run_sync(self, trigger: str, only: set[str] | None = None) -> int | None:
+    async def run_sync(
+        self, trigger: str, only: set[str] | None = None, offline: bool = False
+    ) -> int | None:
+        """Run a sync. ``offline`` matches the stored playlists against the library without
+        asking the source (Spotify) for anything, so it works while rate-limited."""
         if self.engine is None:
             return None
-        if self.source and not (await self.source.status()).ready:
+        if self.source and not offline and not (await self.source.status()).ready:
             log.info("Skipping %s sync: %s is not connected.", trigger, self.source.name)
             return None
         try:
-            return await self.engine.run(trigger, only)
+            result = await self.engine.run(trigger, only, offline)
         except AlreadyRunning:
             return None
+        if self.downloader is not None and await self.downloader.auto_enabled():
+            queued = await self.downloader.enqueue_missing()
+            if queued:
+                log.info("Auto-download queued %d missing track(s).", queued)
+        return result
+
+    def _build_library_check(self) -> Callable[[Track], Awaitable[bool]] | None:
+        dedup = self._navidrome_dedup()
+        if dedup is None:
+            return None
+
+        async def check(track: Track) -> bool:
+            artists = [str(a) for a in (track.artists or []) if a]
+            tags = FileTags(
+                title=track.title,
+                artist=", ".join(artists),
+                album_artist=track.album_artist or (artists[0] if artists else ""),
+                album=track.album or "",
+                isrc=track.isrc,
+            )
+            return await dedup(tags)
+
+        return check
+
+    def _navidrome_dedup(self) -> Callable[[FileTags], Awaitable[bool]] | None:
+        """Check the Navidrome library before filing: ISRC first, then title+artist+album."""
+        s = self.settings
+        if not (
+            s.import_nd_dedup and s.navidrome_url and s.navidrome_user and s.navidrome_password
+        ):
+            return None
+        from metaphora.targets.navidrome.client import SubsonicClient
+
+        nd = SubsonicClient(
+            self.http, s.navidrome_url, s.navidrome_user, s.navidrome_password.get_secret_value()
+        )
+
+        async def dedup(tags: FileTags) -> bool:
+            try:
+                body = await nd.call(
+                    "search3", {"query": tags.title, "songCount": 25, "songOffset": 0}
+                )
+            except Exception:
+                log.warning("Navidrome dedup check failed; filing %s anyway", tags.title)
+                return False
+            keys = artist_keys([tags.artist, tags.album_artist])
+            album = tags.album.casefold()
+            for song in body.get("searchResult3", {}).get("song", []):
+                if tags.isrc and song.get("isrc") == tags.isrc:
+                    return True
+                if (
+                    clean_title(song.get("title", "")) == clean_title(tags.title)
+                    and artist_keys(song.get("artist", "")) & keys
+                    and song.get("album", "").casefold() == album
+                ):
+                    return True
+            return False
+
+        return dedup
 
     async def _last_started(self) -> datetime | None:
         async with self.db.session() as s:
@@ -124,8 +263,12 @@ class Services:
     async def _startup_sync(self) -> None:
         await self.run_sync("startup")
 
-    async def _after_import(self, count: int) -> None:
-        """New files landed: rescan the library, wait for it, then match again."""
+    async def _startup_rematch(self) -> None:
+        await asyncio.sleep(5)
+        await self.run_sync("rematch", offline=True)
+
+    async def _after_import(self, count: int, track_ids: list[str] | None = None) -> None:
+        """New files landed: rescan the library, then re-match the playlists they belong to."""
         if self.target is None or self._import_sync_pending:
             return
         self._import_sync_pending = True
@@ -140,8 +283,29 @@ class Services:
                 if self.engine is None or not self.engine.running:
                     break
                 await asyncio.sleep(10)
-            log.info("%d new file(s) imported; matching again.", count)
-            await self.run_sync("import")
+            affected: set[str] = set()
+            if track_ids:
+                async with self.db.session() as s:
+                    rows = await s.scalars(
+                        select(PlaylistTrack.playlist_id)
+                        .join(Playlist, Playlist.source_id == PlaylistTrack.playlist_id)
+                        .where(
+                            PlaylistTrack.track_id.in_(track_ids),
+                            Playlist.enabled.is_(True),
+                            Playlist.present.is_(True),
+                        )
+                        .distinct()
+                    )
+                    affected = set(rows.all())
+            if affected:
+                log.info(
+                    "%d new file(s) imported; matching again (%d playlist(s)).",
+                    count,
+                    len(affected),
+                )
+            else:
+                log.info("%d new file(s) imported; matching again.", count)
+            await self.run_sync("import", affected or None, offline=True)
         except Exception:
             log.exception("Rescan after import failed")
         finally:

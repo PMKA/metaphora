@@ -15,6 +15,7 @@ export type Status = {
     current_run: number | null;
     progress: { done: number; total: number; current: string } | null;
     schedule: Schedule | null;
+    cooldown_until: string | null;
   };
   import_enabled: boolean;
   lidarr_enabled: boolean;
@@ -103,6 +104,149 @@ export type ImportRow = {
 
 export type LibraryHit = { id: string; label: string; duration: number | null };
 
+export type DownloadJob = {
+  id: string;
+  source: "spotify" | "tidal" | string;
+  title: string;
+  artists: string[];
+  quality: string;
+  status: "queued" | "running" | "done" | "failed" | "no_flac" | "not_found" | "no_match" | "skipped";
+  error: string;
+  file_name: string | null;
+  bytes_done: number | null;
+  bytes_total_est: number | null;
+  bitrate: number | null;
+  started_at: string | null;
+  dest_path: string | null;
+  provider_id: string | null;
+  matched_by: string | null;
+  match_score: number | null;
+  matched_label: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type TidalStatus = {
+  enabled: boolean;
+  healthy: boolean;
+  paused_until: string | null;
+  configured: boolean;
+  signed_in: boolean;
+  expired: boolean;
+  binary: boolean;
+  status: "ready" | "not_signed_in" | "expired" | "missing_binary" | string;
+  detail: string;
+  account: string | null;
+  country: string | null;
+  quality: string;
+};
+
+export type SpotifyStatus = {
+  enabled: boolean;
+  healthy: boolean;
+  paused_until: string | null;
+};
+
+export type DownloadSettings = {
+  quality: string;
+  auto: boolean;
+  enabled: boolean;
+  healthy: boolean;
+  qualities: string[];
+  workers: number;
+  max_auto: number;
+  gap_seconds: number;
+  paused_until: string | null;
+  sources: string[];
+  spotify_enabled: boolean;
+  tidal_enabled: boolean;
+  tidal_quality: string;
+  tidal_hourly_cap: number;
+  tidal: TidalStatus;
+  spotify: SpotifyStatus;
+};
+
+export type TidalTest = {
+  ok: boolean;
+  status: string;
+  detail: string;
+  account: string | null;
+  country: string | null;
+};
+
+export type TidalMatch = {
+  provider_id: string;
+  title: string;
+  artist: string;
+  album: string;
+  duration_s: number | null;
+  isrc: string | null;
+  method: string;
+  score: number;
+  label: string;
+};
+
+export type DownloadPreview = {
+  id: string;
+  title: string;
+  artists: string[];
+  album: string;
+  duration_ms: number | null;
+  isrc: string | null;
+  decision: "match" | "not_found" | "no_match" | "already_in_library" | "duplicate_job" | "error" | string;
+  reason: string;
+  tidal: TidalMatch | null;
+};
+
+export type AuthState = {
+  needs_setup: boolean;
+  authenticated: boolean;
+  pending_totp: boolean;
+  username: string | null;
+  csrf_token: string | null;
+  enrolled: boolean;
+};
+
+export type SetupResult = {
+  next: "totp";
+  csrf_token: string;
+  totp_secret: string;
+  otpauth_uri: string;
+};
+
+export type TotpSecret = { username: string; totp_secret: string; otpauth_uri: string };
+
+export type TotpResult = {
+  csrf_token: string;
+  username: string;
+  recovery_codes: string[] | null;
+  recovery_codes_left: number;
+};
+
+export type AccountInfo = { username: string; recovery_codes_left: number; created_at: string };
+
+export type UiSettings = {
+  spotify_client_id: string | null;
+  navidrome_url: string | null;
+  navidrome_user: string | null;
+  navidrome_password_set: boolean;
+  secret_key_source: string;
+  import_layout: string;
+  import_multidisc: "flat" | "subfolder";
+  import_subdir: string;
+  import_nd_dedup: boolean;
+  tidal_status: string;
+  tidal_signed_in: boolean;
+  tidal_account: string | null;
+  tidal_country: string | null;
+};
+
+let csrfToken: string | null = null;
+
+export function setCsrfToken(token: string | null) {
+  csrfToken = token;
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -110,9 +254,13 @@ export class ApiError extends Error {
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
   const res = await fetch(`/api${path}`, {
     method,
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!res.ok) {
@@ -129,13 +277,64 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 }
 
 export const api = {
+  authState: async () => {
+    const state = await call<AuthState>("GET", "/auth/state");
+    setCsrfToken(state.csrf_token);
+    return state;
+  },
+  setup: async (body: { token: string; username: string; password: string }) => {
+    const result = await call<SetupResult>("POST", "/auth/setup", body);
+    setCsrfToken(result.csrf_token);
+    return result;
+  },
+  setupTotpSecret: () => call<TotpSecret>("GET", "/auth/setup/totp-secret"),
+  login: async (body: { username: string; password: string }) => {
+    const result = await call<{ next: "totp"; csrf_token: string }>("POST", "/auth/login", body);
+    setCsrfToken(result.csrf_token);
+    return result;
+  },
+  loginTotp: async (code: string) => {
+    const result = await call<TotpResult>("POST", "/auth/login/totp", { code });
+    setCsrfToken(result.csrf_token);
+    return result;
+  },
+  logout: async () => {
+    await call<void>("POST", "/auth/logout");
+    setCsrfToken(null);
+  },
+  account: () => call<AccountInfo>("GET", "/account"),
+  changePassword: (current_password: string, new_password: string) =>
+    call<void>("POST", "/account/password", { current_password, new_password }),
+  resetTotp: (password: string) =>
+    call<TotpSecret>("POST", "/account/totp/reset", { password }),
+  confirmTotp: (code: string) =>
+    call<{ recovery_codes: string[] }>("POST", "/account/totp/confirm", { code }),
+  regenerateRecoveryCodes: (password: string) =>
+    call<{ recovery_codes: string[] }>("POST", "/account/recovery-codes", { password }),
+  settings: () => call<UiSettings>("GET", "/settings"),
+  saveSettings: (body: {
+    spotify_client_id?: string;
+    navidrome_url?: string;
+    navidrome_user?: string;
+    navidrome_password?: string;
+    import_layout?: string;
+    import_multidisc?: "flat" | "subfolder";
+    import_subdir?: string;
+    import_nd_dedup?: boolean;
+  }) => call<UiSettings>("PUT", "/settings", body),
+  importPreview: (body: {
+    layout?: string;
+    multidisc?: "flat" | "subfolder";
+    subdir?: string;
+  }) => call<{ path: string }>("POST", "/settings/import-preview", body),
   status: () => call<Status>("GET", "/status"),
   playlists: () => call<Playlist[]>("GET", "/playlists"),
   refreshPlaylists: () => call<Playlist[]>("POST", "/playlists/refresh"),
   setEnabled: (id: string, enabled: boolean) => call<Playlist>("PATCH", `/playlists/${encodeURIComponent(id)}`, { enabled }),
   tracks: (id: string) => call<Track[]>("GET", `/playlists/${encodeURIComponent(id)}/tracks`),
   missing: () => call<Track[]>("GET", "/missing"),
-  sync: (playlists?: string[]) => call<{ started: boolean }>("POST", "/sync", { playlists: playlists ?? null }),
+  sync: (playlists?: string[], offline = false) =>
+    call<{ started: boolean }>("POST", "/sync", { playlists: playlists ?? null, offline }),
   runs: () => call<Run[]>("GET", "/runs"),
   setSchedule: (s: { mode: ScheduleMode; interval_minutes: number; times: string[] }) =>
     call<Schedule>("PUT", "/schedule", s),
@@ -149,4 +348,21 @@ export const api = {
   spotifyPasteBack: (url: string) => call<void>("POST", "/auth/spotify/complete", { url }),
   spotifyDisconnect: () => call<void>("POST", "/auth/spotify/disconnect"),
   lidarrWant: (artist: string, album: string) => call<{ message: string }>("POST", "/lidarr/want", { artist, album }),
+  downloads: () => call<DownloadJob[]>("GET", "/downloads"),
+  downloadQueue: (body: { track_ids?: string[]; playlist_ids?: string[]; quality?: string; retry?: boolean }) =>
+    call<{ queued: number }>("POST", "/downloads", body),
+  downloadPreview: (track_ids: string[]) =>
+    call<DownloadPreview[]>("POST", "/downloads/preview", { track_ids }),
+  downloadSettings: () => call<DownloadSettings>("GET", "/downloads/settings"),
+  setDownloadSettings: (s: {
+    quality?: string;
+    auto?: boolean;
+    workers?: number;
+    max_auto?: number;
+    sources?: ("tidal" | "spotify")[];
+    spotify_enabled?: boolean;
+    tidal_enabled?: boolean;
+    tidal_quality?: "high" | "max";
+  }) => call<DownloadSettings>("PUT", "/downloads/settings", s),
+  tidalTest: () => call<TidalTest>("POST", "/downloads/tidal/test"),
 };

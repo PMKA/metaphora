@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from metaphora.core.http import HttpError, request
+from metaphora.core.http import HttpError, request, retry_after_seconds
 from metaphora.core.models import SourcePlaylist, SourcePlaylistSummary, SourceTrack
 from metaphora.core.plugins import PluginStatus
 from metaphora.sources.spotify.auth import NotConnected, SpotifyAuth
@@ -62,7 +62,11 @@ class SpotifySource:
             if resp.status_code in (403, 404):
                 raise PlaylistUnavailable(f"Spotify returned {resp.status_code} for {url}")
             if resp.status_code >= 400:
-                raise HttpError(f"Spotify {resp.status_code}: {resp.text[:300]}", resp.status_code)
+                raise HttpError(
+                    f"Spotify {resp.status_code}: {resp.text[:300]}",
+                    resp.status_code,
+                    retry_after_seconds(resp) if resp.status_code == 429 else None,
+                )
             data: dict[str, Any] = resp.json()
             return data
         raise NotConnected("Spotify keeps rejecting the sign-in. Connect again.")
@@ -179,6 +183,7 @@ def parse_track(item: dict[str, Any] | None) -> SourceTrack | None:
     ):
         return None
     album = item.get("album") or {}
+    album_artists = album.get("artists") or []
     return SourceTrack(
         source_id=item["id"],
         title=item.get("name") or "",
@@ -189,4 +194,7 @@ def parse_track(item: dict[str, Any] | None) -> SourceTrack | None:
         track_number=item.get("track_number"),
         disc_number=item.get("disc_number"),
         url=(item.get("external_urls") or {}).get("spotify"),
+        album_artist=(album_artists[0].get("name") or "") if album_artists else "",
+        album_date=album.get("release_date") or None,
+        album_total=album.get("total_tracks"),
     )

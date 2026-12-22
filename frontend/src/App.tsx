@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { api, type Status } from "./lib/api";
+import { useCallback, useEffect, useState } from "react";
+import { api, type AuthState, type Status } from "./lib/api";
 import { useAsync } from "./lib/useAsync";
 import { ScheduleControl } from "./components/ScheduleControl";
 import { PlaylistsView } from "./components/PlaylistsView";
@@ -7,9 +7,12 @@ import { MissingView } from "./components/MissingView";
 import { RunsView } from "./components/RunsView";
 import { ImportsView } from "./components/ImportsView";
 import { SetupView } from "./components/SetupView";
+import { AccountView } from "./components/AccountView";
+import { DownloadsView } from "./components/DownloadsView";
+import { LoginView, SetupWizard, TotpChallenge } from "./components/AuthView";
 
-type Tab = "playlists" | "missing" | "imports" | "runs" | "setup";
-const TABS: Tab[] = ["playlists", "missing", "imports", "runs", "setup"];
+type Tab = "playlists" | "missing" | "downloads" | "imports" | "runs" | "setup" | "account";
+const TABS: Tab[] = ["playlists", "missing", "downloads", "imports", "runs", "setup", "account"];
 const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 function readNotice(): { kind: "ok" | "bad"; text: string } | null {
@@ -24,14 +27,59 @@ function readNotice(): { kind: "ok" | "bad"; text: string } | null {
 }
 
 export default function App() {
+  const [auth, setAuth] = useState<AuthState | null>(null);
+  const [checking, setChecking] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      setAuth(await api.authState());
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuth();
+  }, [refreshAuth]);
+
+  if (checking) {
+    return <div className="auth-page">Loading…</div>;
+  }
+  if (error && !auth) {
+    return <div className="auth-page status-failed">{error}</div>;
+  }
+  if (!auth) return null;
+  if (auth.needs_setup) {
+    return <SetupWizard onDone={refreshAuth} />;
+  }
+  if (!auth.authenticated && auth.pending_totp) {
+    return (
+      <TotpChallenge username={auth.username} enrolled={auth.enrolled} onDone={refreshAuth} />
+    );
+  }
+  if (!auth.authenticated) {
+    return <LoginView onDone={refreshAuth} />;
+  }
+  return <MainApp username={auth.username ?? ""} onLoggedOut={refreshAuth} />;
+}
+
+function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () => void }) {
   const status = useAsync(api.status, [], 5000);
-  const [tab, setTabState] = useState<Tab>(() => (TABS.includes(location.hash.slice(1) as Tab) ? (location.hash.slice(1) as Tab) : "playlists"));
+  const [tab, setTabState] = useState<Tab>(() => {
+    const fromHash = location.hash.slice(1).split("?")[0] as Tab;
+    return TABS.includes(fromHash) ? fromHash : "playlists";
+  });
   const setTab = (t: Tab) => {
     setTabState(t);
     history.replaceState(null, "", t === "playlists" ? location.pathname : `#${t}`);
   };
   const [notice, setNotice] = useState(readNotice);
   const [missingCount, setMissingCount] = useState<number | null>(null);
+  const [downloadCount, setDownloadCount] = useState<number | null>(null);
   const s = status.data;
   const ready = !!s?.source.ready && !!s?.target.ready;
 
@@ -42,15 +90,40 @@ export default function App() {
   }, [s === undefined]);
 
   useEffect(() => {
-    api.missing().then((m) => setMissingCount(m.length)).catch(() => undefined);
+    api
+      .missing()
+      .then((m) => setMissingCount(m.length))
+      .catch(() => undefined);
   }, [s?.sync.running]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const check = () => {
+      api
+        .downloads()
+        .then((jobs) => {
+          if (!cancelled) {
+            setDownloadCount(jobs.filter((j) => j.status === "queued" || j.status === "running").length);
+          }
+        })
+        .catch(() => undefined);
+    };
+    check();
+    const id = window.setInterval(check, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [tab]);
 
   const tabs: [Tab, string, number | null][] = [
     ["playlists", "Playlists", null],
     ["missing", "Missing", missingCount],
+    ["downloads", "Downloads", downloadCount || null],
     ...(s?.import_enabled ? ([["imports", "Imports", null]] as [Tab, string, null][]) : []),
     ["runs", "History", null],
     ["setup", "Setup", null],
+    ["account", "Account", null],
   ];
 
   return (
@@ -61,7 +134,11 @@ export default function App() {
         </div>
         <nav className="nav">
           {tabs.map(([key, label, count]) => (
-            <button key={key} aria-current={tab === key ? "page" : undefined} onClick={() => setTab(key)}>
+            <button
+              key={key}
+              aria-current={tab === key ? "page" : undefined}
+              onClick={() => setTab(key)}
+            >
               {label}
               {count ? <span className="count">{count}</span> : null}
             </button>
@@ -69,19 +146,35 @@ export default function App() {
         </nav>
         <div className="spacer" />
         {s && <Connections status={s} />}
-        {s?.sync.schedule && <ScheduleControl schedule={s.sync.schedule} onSaved={status.reload} />}
+        {s?.sync.schedule && (
+          <ScheduleControl schedule={s.sync.schedule} onSaved={status.reload} />
+        )}
         {s && <SyncButton status={s} onStarted={status.reload} />}
+        <button className="btn quiet account-btn" onClick={() => setTab("account")} title="Account">
+          {username}
+        </button>
       </header>
+      {s?.sync.cooldown_until && (
+        <div className="notice warn">
+          Spotify is rate-limiting requests until about{" "}
+          {new Date(s.sync.cooldown_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.
+          Downloads keep working, and syncs re-match your stored playlists without asking Spotify.
+        </div>
+      )}
       {notice && (
         <div className={`notice ${notice.kind}`} onClick={() => setNotice(null)}>
           {notice.text}
         </div>
       )}
-      {tab === "playlists" && <PlaylistsView syncing={!!s?.sync.running} ready={ready} onSync={status.reload} />}
+      {tab === "playlists" && (
+        <PlaylistsView syncing={!!s?.sync.running} ready={ready} onSync={status.reload} />
+      )}
       {tab === "missing" && <MissingView lidarr={!!s?.lidarr_enabled} />}
+      {tab === "downloads" && <DownloadsView />}
       {tab === "imports" && <ImportsView />}
       {tab === "runs" && <RunsView running={!!s?.sync.running} schedule={s?.sync.schedule ?? null} />}
       {tab === "setup" && s && <SetupView status={s} onChange={status.reload} />}
+      {tab === "account" && <AccountView username={username} onLoggedOut={onLoggedOut} />}
     </div>
   );
 }
@@ -109,7 +202,11 @@ function SyncButton({ status, onStarted }: { status: Status; onStarted: () => vo
   return (
     <button
       className="btn primary"
-      title={running && status.sync.progress ? status.sync.progress.current : "Sync every included playlist now"}
+      title={
+        running && status.sync.progress
+          ? status.sync.progress.current
+          : "Sync every included playlist now"
+      }
       disabled={!ready || running || busy}
       onClick={async () => {
         setBusy(true);

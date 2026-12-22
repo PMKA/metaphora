@@ -15,9 +15,20 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
 class HttpError(RuntimeError):
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, status: int | None = None, retry_after: float | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
+
+
+def retry_after_seconds(resp: httpx.Response) -> float | None:
+    """The Retry-After header as seconds, if the server sent a usable one."""
+    value = resp.headers.get("Retry-After")
+    if value and value.strip().isdigit():
+        return float(value.strip())
+    return None
 
 
 def new_client() -> httpx.AsyncClient:
@@ -55,8 +66,15 @@ async def request(
         else:
             if resp.status_code not in RETRY_STATUS or attempt == attempts:
                 return resp
-            retry_after = resp.headers.get("Retry-After")
-            wait = float(retry_after) if retry_after and retry_after.isdigit() else delay
+            retry_after = retry_after_seconds(resp)
+            if resp.status_code == 429 and retry_after is not None and retry_after > max_wait:
+                # A long lockout: retrying every minute only prolongs it. Hand the 429 back
+                # (with Retry-After intact) so the caller can back off properly.
+                log.warning(
+                    "%s %s rate-limited; server says retry in %.0fs", method, url, retry_after
+                )
+                return resp
+            wait = retry_after if retry_after is not None else delay
         wait = min(wait, max_wait) + random.uniform(0, 0.5)
         log.info("Retrying %s %s in %.1fs (attempt %d/%d)", method, url, wait, attempt, attempts)
         await asyncio.sleep(wait)

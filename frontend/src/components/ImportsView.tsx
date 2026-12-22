@@ -34,7 +34,7 @@ export function ImportsView() {
                     <div className="t-sub">{[r.artist, r.album].filter(Boolean).join(" · ")}</div>
                   </td>
                   <td className={CLASS[r.status]}>{LABEL[r.status]}</td>
-                  <td className="last hide-sm faint">
+                  <td className="last hide-sm show-card faint">
                     <div className="ellip" style={{ maxWidth: 420 }} title={r.dest_path ?? r.message}>
                       {r.dest_path ?? r.message}
                     </div>

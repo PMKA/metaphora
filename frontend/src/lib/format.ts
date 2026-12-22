@@ -29,3 +29,11 @@ export function when(iso: string | null | undefined): string {
 export function plainText(html: string): string {
   return new DOMParser().parseFromString(html, "text/html").body.textContent ?? "";
 }
+
+// Turn a raw API error into something a person can act on.
+export function friendlyError(msg: string): string {
+  if (/\b429\b/.test(msg) || /QUOTA_EXCEEDED|Too many requests/i.test(msg)) {
+    return "Spotify is rate-limiting requests. Downloads still work, and syncs re-match from the playlists already stored until it clears.";
+  }
+  return msg;
+}
