@@ -6,8 +6,11 @@ passed to tiddl through the environment; nothing here logs a token.
 
 Resolution reuses :mod:`metaphora.core.matching` so Tidal candidates follow the
 same rules as the library matcher (ISRC, exact, fuzzy, version-word guard and
-the ambiguity margin). Downloads try Tidal first and only accept real FLAC
-files whose tags match the Spotify track they were resolved for.
+the ambiguity margin). An ISRC hit must also agree with the source on title,
+artist and version, or it is refused as an ISRC conflict (`isrc_conflict`) and
+resolution falls back to the title+artist search. Downloads try Tidal first and
+only accept real FLAC files whose tags match the Spotify track they were
+resolved for.
 """
 
 from __future__ import annotations
@@ -479,10 +482,20 @@ class TidalMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class RejectedCandidate:
+    """A Tidal candidate that was considered and refused, and why."""
+
+    track: TidalTrack
+    reason: str
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ResolveOutcome:
     status: Literal["matched", "not_found", "no_match", "already_in_library"]
     match: TidalMatch | None = None
     reason: str = ""
+    rejected: tuple[RejectedCandidate, ...] = ()
 
 
 def _within_duration(duration_ms: int | None, duration_s: int | None, tol: float) -> bool:
@@ -528,6 +541,9 @@ class TidalResolver:
             return ResolveOutcome("already_in_library", reason="Already in the library")
         source = self._source_track(track)
         src_isrc = (track.isrc or "").strip().upper()
+        rejected: list[RejectedCandidate] = []
+        # Sanity checks only need the config, not an index.
+        checker = Matcher(LibraryIndex(()), self.config)
 
         if src_isrc:
             try:
@@ -547,18 +563,35 @@ class TidalResolver:
                 )
             ]
             if kept:
-                index = LibraryIndex(t.as_library_track() for t in kept)
-                result = Matcher(index, self.config).match(source)
-                if (
-                    result.matched
-                    and result.method == MatchMethod.ISRC
-                    and result.track is not None
-                ):
-                    chosen = next(t for t in kept if t.id == result.track.target_id)
-                    return ResolveOutcome(
-                        "matched",
-                        TidalMatch(chosen.id, "isrc", 100.0, chosen),
-                    )
+                # An ISRC can collide with an unrelated track: never trust the code alone.
+                sane: list[TidalTrack] = []
+                for t in kept:
+                    problem = checker.isrc_sanity_problem(source, t.as_library_track())
+                    if problem:
+                        log.info(
+                            "Tidal ISRC %s hit %s (%r) rejected: %s",
+                            src_isrc,
+                            t.id,
+                            t.title,
+                            problem,
+                        )
+                        rejected.append(RejectedCandidate(t, "isrc_conflict", problem))
+                    else:
+                        sane.append(t)
+                if sane:
+                    index = LibraryIndex(t.as_library_track() for t in sane)
+                    result = Matcher(index, self.config).match(source)
+                    if (
+                        result.matched
+                        and result.method == MatchMethod.ISRC
+                        and result.track is not None
+                    ):
+                        chosen = next(t for t in sane if t.id == result.track.target_id)
+                        return ResolveOutcome(
+                            "matched",
+                            TidalMatch(chosen.id, "isrc", 100.0, chosen),
+                            rejected=tuple(rejected),
+                        )
 
         query_parts = [track.title, source.primary_artist]
         query = " ".join(p for p in query_parts if p).strip()
@@ -566,19 +599,55 @@ class TidalResolver:
         if not candidates and source.primary_artist:
             candidates = await self.api.search(track.title, limit=15)
         if not candidates:
-            return ResolveOutcome("not_found", reason="No Tidal search results")
+            return ResolveOutcome(
+                "not_found", reason="No Tidal search results", rejected=tuple(rejected)
+            )
+        if src_isrc:
+            # The matcher's ISRC step would otherwise re-accept a colliding search hit.
+            seen = {r.track.id for r in rejected}
+            sane_candidates: list[TidalTrack] = []
+            for t in candidates:
+                if (t.isrc or "").strip().upper() == src_isrc:
+                    problem = checker.isrc_sanity_problem(source, t.as_library_track())
+                    if problem:
+                        if t.id not in seen:
+                            seen.add(t.id)
+                            rejected.append(RejectedCandidate(t, "isrc_conflict", problem))
+                        continue
+                sane_candidates.append(t)
+            candidates = sane_candidates
+            if not candidates:
+                return ResolveOutcome(
+                    "no_match",
+                    reason="only ISRC-conflicting Tidal candidates",
+                    rejected=tuple(rejected),
+                )
 
         index = LibraryIndex(t.as_library_track() for t in candidates)
         result = Matcher(index, self.config).match(source)
         if result.matched and result.track is not None:
             chosen = next(t for t in candidates if t.id == result.track.target_id)
-            method = "exact" if result.method == MatchMethod.EXACT else "fuzzy"
+            if result.method == MatchMethod.ISRC:
+                method = "isrc"
+            elif result.method == MatchMethod.EXACT:
+                method = "exact"
+            else:
+                method = "fuzzy"
             return ResolveOutcome(
                 "matched",
                 TidalMatch(chosen.id, method, float(result.score), chosen),
+                rejected=tuple(rejected),
             )
         reason = result.reason or "no confident match"
-        return ResolveOutcome("no_match", reason=reason)
+        seen = {r.track.id for r in rejected}
+        by_id = {t.id: t for t in candidates}
+        for candidate in result.candidates:
+            rejected_track = by_id.get(candidate.track.target_id)
+            if rejected_track is None or rejected_track.id in seen:
+                continue
+            seen.add(rejected_track.id)
+            rejected.append(RejectedCandidate(rejected_track, candidate.reason or reason))
+        return ResolveOutcome("no_match", reason=reason, rejected=tuple(rejected))
 
 
 # -- fetch and verification ----------------------------------------------------
@@ -1066,6 +1135,7 @@ class TidalFetcher:
 
 __all__ = [
     "TIDAL_QUALITIES",
+    "RejectedCandidate",
     "ResolveOutcome",
     "TidalApi",
     "TidalAuth",

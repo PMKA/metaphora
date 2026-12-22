@@ -104,6 +104,7 @@ class MatchMethod(StrEnum):
 class Candidate:
     track: LibraryTrack
     score: float
+    reason: str = ""  # why the matcher refused this candidate ("" when it was acceptable)
 
 
 @dataclass(frozen=True, slots=True)

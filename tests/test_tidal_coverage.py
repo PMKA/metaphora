@@ -66,5 +66,85 @@ def test_coverage_script_fixture_mode_writes_matches_and_reasons(tmp_path: Path)
     assert detail["2"]["decision"] == "n"
     assert detail["2"]["tidal"] is None
     assert "different version" in detail["2"]["reason"]
+    # The refused row keeps its closest candidates and why each was refused.
+    assert [(c["id"], c["title"], c["artist"], c["reason"]) for c in detail["2"]["rejected"]] == [
+        ("49841214", "Fake Song", "Fake Artist", "different version")
+    ]
+    assert detail["1"]["rejected"] == []
     assert detail["3"]["status"] == "not_found"
     assert "No Tidal search results" in detail["3"]["reason"]
+    assert detail["3"]["rejected"] == []
+
+
+def test_coverage_script_records_isrc_conflict_and_rejected_candidates(tmp_path: Path) -> None:
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            {
+                "tracks": [
+                    {
+                        "id": 900,
+                        "title": "One Dollar Wednesdays",
+                        "artist": "Fake Artist",
+                        "artists": [{"name": "Fake Artist"}],
+                        "album": {"title": "Other Album", "artist": {"name": "Fake Artist"}},
+                        "duration": 200,
+                        "isrc": "COLLIDEISRC",
+                    },
+                    {
+                        "id": 901,
+                        "title": "Fake Song",
+                        "artist": "Fake Artist",
+                        "artists": [{"name": "Fake Artist"}],
+                        "album": {"title": "Album", "artist": {"name": "Fake Artist"}},
+                        "duration": 200,
+                        "isrc": "OTHERISRC",
+                    },
+                    {
+                        "id": 902,
+                        "title": "Fake Song",
+                        "artist": "Someone Else",
+                        "artists": [{"name": "Someone Else"}],
+                        "album": {"title": "Album", "artist": {"name": "Someone Else"}},
+                        "duration": 200,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    csv_path = tmp_path / "coverage-sample.csv"
+    csv_path.write_text(
+        "n,artist,title,album,year,isrc,on_tidal (y/n)\n"
+        "1,Fake Artist,Fake Song (with Guest),Album,2024,COLLIDEISRC,\n"
+        "2,Somebody,Fake Song,Album,2024,,\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), str(csv_path), "--fixture", str(fixture)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+    detail = json.loads(csv_path.with_suffix(".detail.json").read_text(encoding="utf-8"))
+    # Row 1: the colliding ISRC hit is rejected, then the title+artist search finds the real track.
+    matched = detail["1"]
+    assert matched["decision"] == "y" and matched["method"] == "exact"
+    assert matched["tidal"]["id"] == "901"
+    assert [
+        (c["id"], c["title"], c["artist"], c["reason"], c["detail"]) for c in matched["rejected"]
+    ] == [("900", "One Dollar Wednesdays", "Fake Artist", "isrc_conflict", "different title")]
+
+    # Row 2: a refused row keeps the candidates and the reason each was refused.
+    refused = detail["2"]
+    assert refused["decision"] == "n" and refused["status"] == "no_match"
+    assert "different artist" in refused["reason"]
+    rejected = {c["id"]: c for c in refused["rejected"]}
+    assert set(rejected) == {"901", "902"}
+    assert rejected["901"]["title"] == "Fake Song"
+    assert rejected["901"]["artist"] == "Fake Artist"
+    assert rejected["901"]["reason"] == "different artist"
+    assert rejected["902"]["artist"] == "Someone Else"
+    assert rejected["902"]["reason"] == "different artist"

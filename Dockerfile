@@ -41,6 +41,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=app /app/.venv /app/.venv
 COPY --from=app /app/bin/spotify-lossless /app/bin/spotify-lossless
+COPY --chmod=755 scripts /app/scripts
 COPY --from=tiddl /opt/tiddl /opt/tiddl
 RUN chmod 755 /app/bin/spotify-lossless \
     && ln -s /opt/tiddl/bin/tiddl /usr/local/bin/tiddl
