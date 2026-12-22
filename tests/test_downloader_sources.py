@@ -699,6 +699,90 @@ async def test_tidal_device_login_failure_is_reported(tmp_path: Path) -> None:
     await fetcher.close()
 
 
+async def test_tidal_device_login_relogin_when_already_signed_in(tmp_path: Path) -> None:
+    """A Ready card's "Sign in to Tidal again" must still start a device-code flow.
+
+    Real tiddl prints "Already logged in." and exits 0 when $TIDDL_PATH/auth.json
+    exists, so the new flow runs in an empty directory and the working token is
+    replaced only after the new login succeeds.
+    """
+    tiddl = tmp_path / "tiddl"
+    auth_file = write_auth(tiddl, token="OLD-TOKEN-1", user_id="55", country="NZ")
+    script = write_script(
+        tmp_path / "tiddl-login",
+        'if [ -f "$TIDDL_PATH/auth.json" ]; then\n'
+        '  echo "Already logged in."\n'
+        "  exit 0\n"
+        "fi\n"
+        "echo \"Go to 'https://link.tidal.com/FGHIJ' and complete authentication!\"\n"
+        "sleep 0.3\n"
+        'printf \'{"token":"NEW-TOKEN-Q7","refresh_token":"R7",'
+        '"expires_at":%s,"user_id":"88","country_code":"NZ"}\' '
+        '"$(( $(date +%s) + 3600 ))" > "$TIDDL_PATH/auth.json"\n',
+    )
+    settings = make_settings(tmp_path, tiddl_path=tiddl, tiddl_bin=script)
+    fetcher = TidalFetcher(settings)
+    started = await fetcher.start_login()
+    assert started.state == "pending"
+    assert started.url == "https://link.tidal.com/FGHIJ"
+    assert started.code == "FGHIJ"
+    assert "NEW-TOKEN-Q7" not in str(started)
+    # The working token stays in place while the new flow is pending.
+    assert "OLD-TOKEN-1" in auth_file.read_text(encoding="utf-8")
+    await wait_until(lambda: fetcher.login_state().state == "done", timeout=5)
+    done = fetcher.login_state()
+    assert done.state == "done" and "NEW-TOKEN-Q7" not in str(done)
+    status = await fetcher.status()
+    assert status.status == "ready" and status.account == "88"
+    assert "NEW-TOKEN-Q7" in auth_file.read_text(encoding="utf-8")
+    # The temporary login directory is cleaned up.
+    assert [p.name for p in tiddl.iterdir()] == ["auth.json"]
+    await fetcher.close()
+
+
+async def test_tidal_device_login_cancel_or_failure_keeps_existing_token(tmp_path: Path) -> None:
+    tiddl = tmp_path / "tiddl"
+    auth_file = write_auth(tiddl, token="OLD-TOKEN-1", user_id="55", country="NZ")
+    slow = write_script(
+        tmp_path / "tiddl-login-slow",
+        "echo \"Go to 'https://link.tidal.com/QRSTU' and complete authentication!\"\nsleep 5\n",
+    )
+    settings = make_settings(tmp_path, tiddl_path=tiddl, tiddl_bin=slow)
+    fetcher = TidalFetcher(settings)
+    started = await fetcher.start_login()
+    assert started.state == "pending" and started.code == "QRSTU"
+    cancelled = await fetcher.cancel_login()
+    assert cancelled.state == "cancelled"
+    assert "OLD-TOKEN-1" in auth_file.read_text(encoding="utf-8")
+    assert [p.name for p in tiddl.iterdir()] == ["auth.json"]
+    status = await fetcher.status()
+    assert status.status == "ready" and status.account == "55"
+    await fetcher.close()
+
+    # A fresh flow that exits 0 without writing a session must not report done
+    # just because the old token is still there, and must leave it untouched.
+    noop = write_script(tmp_path / "tiddl-login-noop", 'echo "Already logged in."\nexit 0\n')
+    settings2 = make_settings(tmp_path, tiddl_path=tiddl, tiddl_bin=noop)
+    fetcher2 = TidalFetcher(settings2)
+    await fetcher2.start_login()
+    await wait_until(lambda: fetcher2.login_state().state == "failed", timeout=5)
+    assert "OLD-TOKEN-1" in auth_file.read_text(encoding="utf-8")
+    assert [p.name for p in tiddl.iterdir()] == ["auth.json"]
+    await fetcher2.close()
+
+
+async def test_tidal_device_login_reports_unusable_tiddl_dir(tmp_path: Path) -> None:
+    tiddl = tmp_path / "tiddl"
+    tiddl.write_text("not a directory", encoding="utf-8")
+    script = write_script(tmp_path / "tiddl-login", "exit 0\n")
+    settings = make_settings(tmp_path, tiddl_path=tiddl, tiddl_bin=script)
+    fetcher = TidalFetcher(settings)
+    started = await fetcher.start_login()
+    assert started.state == "failed"
+    assert "Could not prepare Tidal sign-in" in started.detail
+    await fetcher.close()
+
+
 async def test_tidal_refresh_api_uses_subscription_endpoint(tmp_path: Path) -> None:
     tiddl = tmp_path / "tiddl"
     write_auth(tiddl, token="TOK", user_id="55", country="NZ")

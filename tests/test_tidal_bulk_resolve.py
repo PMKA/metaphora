@@ -10,6 +10,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -980,3 +981,84 @@ def test_bulk_dry_resolve_merges_journal_rows_missing_from_the_store(tmp_path: P
     finally:
         con.close()
     assert row == ("match", "701")
+
+
+async def test_verify_streamable_rechecks_match_rows_from_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = load_script()
+    db_path = _seed_store_db(tmp_path)
+    # Rows written through the script's own store writer: decision is 'match'
+    # (or 'refuse'), the shape the real 4602-row store has.
+    resolved_at = datetime(2026, 1, 1, tzinfo=UTC)
+    mod.write_resolution(
+        db_path,
+        "a1",
+        mod.Result(
+            decision="match",
+            method="isrc",
+            score=100.0,
+            tidal={
+                "id": "701",
+                "title": "Alpha Song",
+                "artist": "Alpha Artist",
+                "duration_s": 200,
+                "isrc": "ISRC-A1",
+            },
+        ),
+        resolved_at=resolved_at,
+    )
+    mod.write_resolution(
+        db_path,
+        "a2",
+        mod.Result(decision="refuse", reason="No Tidal search results"),
+        resolved_at=resolved_at,
+    )
+    checked_ids: list[str] = []
+    replacement = TidalTrack(
+        id="702",
+        title="Alpha Song",
+        artists=("Alpha Artist",),
+        album="Album Deluxe",
+        duration_s=200,
+        isrc="ISRC-A1",
+        stream_ready=True,
+        allow_streaming=True,
+    )
+
+    class StubApi:
+        async def track(self, track_id: str) -> TidalTrack:
+            checked_ids.append(track_id)
+            return TidalTrack(
+                id=track_id,
+                title="Alpha Song",
+                artists=("Alpha Artist",),
+                album="Album",
+                duration_s=200,
+                isrc="ISRC-A1",
+                stream_ready=False,
+                allow_streaming=False,
+            )
+
+    class StubResolver:
+        async def resolve(self, track: Any) -> ResolveOutcome:
+            return ResolveOutcome(
+                "matched",
+                match=TidalMatch(provider_id="702", method="isrc", score=100.0, track=replacement),
+            )
+
+    monkeypatch.setattr(mod, "build_resolver", lambda args: (StubResolver(), StubApi()))
+    args = SimpleNamespace(db=db_path, limit=None, progress_every=10)
+    assert await mod.verify_streamable(args) == 0
+    out = capsys.readouterr().out
+    assert checked_ids == ["701"]
+    assert "Checked 1/1 of 1 matched rows; 1 not streamable; 1 updated; 0 errors" in out
+    con = sqlite3.connect(db_path)
+    try:
+        rows = {
+            r[0]: (r[1], r[2])
+            for r in con.execute("SELECT source_id, decision, tidal_id FROM resolve_results")
+        }
+    finally:
+        con.close()
+    assert rows == {"a1": ("match", "702"), "a2": ("refuse", None)}
