@@ -135,6 +135,30 @@ async def test_tidal_no_match_falls_back_to_spotify(tmp_path: Path, db: Database
     await fetcher.close()
 
 
+async def test_tidal_atmos_only_candidates_are_refused_without_downloading(
+    tmp_path: Path, db: Database
+) -> None:
+    await add_track(db, make_track("t1", isrc="SPOTIFYISRC", duration_ms=100))
+    marker = tmp_path / "tiddl-ran"
+    atmos = tidal_track("237983578", duration_s=0, isrc="SPOTIFYISRC", audio_modes=("DOLBY_ATMOS",))
+    api = FakeApi(by_isrc={"SPOTIFYISRC": [atmos]}, default_search=[atmos])
+    dl, _settings, fetcher = await make_env(
+        db,
+        tmp_path,
+        api=api,
+        tiddl_body=f"touch '{marker}'\n",
+        spotify_download_enabled=False,
+    )
+    assert await dl.enqueue(["t1"]) == 1
+    await dl.start()
+    refused = await wait_for(db, "t1", "no_match", source="tidal")
+    assert "Dolby Atmos" in refused.error
+    assert not marker.exists()
+    assert await row(db, "t1", "spotify") is None
+    await dl.stop()
+    await fetcher.close()
+
+
 async def test_tidal_no_match_without_spotify_does_not_fallback(
     tmp_path: Path, db: Database
 ) -> None:

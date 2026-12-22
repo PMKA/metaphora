@@ -8,6 +8,12 @@ title+artist search through core.matching.Matcher) using the tiddl session in
 the chosen Tidal match (id, title, artist, album, duration, ISRC, method,
 score) or the Matcher's refusal reason for every row.
 
+The CSV has no track durations, so this script matches on title/artist (and
+ISRC) without checking length. Metaphora's live resolve uses Spotify's real
+duration and can refuse a row this script marked ``y`` (for example when the
+Tidal and Spotify lengths differ by more than the tolerance), so the coverage
+count is a ceiling, not the expected download yield.
+
     # login once in the container (operator):
     #   TIDDL_PATH=/data/tiddl tiddl auth login
     python scripts/tidal_coverage.py coverage-sample.csv --tiddl-path /data/tiddl --limit 50
@@ -187,6 +193,12 @@ class FixtureApi:
         if isinstance(album, dict) and isinstance(album.get("artist"), dict):
             album_artist = str(album["artist"].get("name") or "")
         duration = t.get("duration")
+        raw_modes = t.get("audioModes")
+        audio_modes = (
+            tuple(str(m).strip() for m in raw_modes if isinstance(m, str) and m.strip())
+            if isinstance(raw_modes, list)
+            else ()
+        )
         return TidalTrack(
             id=str(t.get("id") or ""),
             title=str(t.get("title") or ""),
@@ -195,6 +207,7 @@ class FixtureApi:
             album_artist=album_artist or (artists[0] if artists else ""),
             duration_s=int(duration) if duration is not None else None,
             isrc=str(t.get("isrc") or "") or None,
+            audio_modes=audio_modes,
         )
 
     async def by_isrc(self, isrc: str) -> list[TidalTrack]:

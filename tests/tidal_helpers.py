@@ -136,6 +136,7 @@ def tidal_track(
     duration_s: int | None = 200,
     isrc: str | None = "TIDALISRC",
     cover_id: str | None = None,
+    audio_modes: tuple[str, ...] = (),
 ) -> TidalTrack:
     return TidalTrack(
         id=tid,
@@ -146,6 +147,7 @@ def tidal_track(
         duration_s=duration_s,
         isrc=isrc,
         cover_id=cover_id,
+        audio_modes=audio_modes,
     )
 
 
