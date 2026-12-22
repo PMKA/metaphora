@@ -4,6 +4,7 @@ import { useAsync } from "../lib/useAsync";
 import { ago, friendlyError, pct, plainText } from "../lib/format";
 import { coverAccent, FALLBACK_ACCENT } from "../lib/coverColor";
 import { TrackTable } from "./TrackTable";
+import { State } from "./State";
 
 export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; ready: boolean; onSync: () => void }) {
   const lists = useAsync(api.playlists, [syncing], syncing ? 3000 : undefined);
@@ -24,33 +25,73 @@ export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; re
     );
   }, [current?.image_url]);
 
+  if (lists.loading && !lists.data) {
+    return (
+      <div className="body single">
+        <main className="main">
+          <div className="page">
+            <State kind="loading" title="Loading playlists" text="Reading your Spotify playlists…" />
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  if (lists.error && !lists.data) {
+    return (
+      <div className="body single">
+        <main className="main">
+          <div className="page">
+            <State
+              kind="error"
+              title="Couldn't load playlists"
+              text={lists.error}
+              action={
+                <button type="button" className="btn" onClick={() => void lists.reload()}>
+                  Try again
+                </button>
+              }
+            />
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   if (!lists.loading && all.length === 0) {
     return (
       <div className="body single">
-        <div className="empty">
-          <h2>No playlists yet</h2>
-          <p>
-            {ready
-              ? "Metaphora hasn't read your playlists yet. Load them now; nothing is written to Navidrome until you sync."
-              : "Connect Spotify and Navidrome on the Setup tab first."}
-          </p>
-          {ready && (
-            <button
-              className="btn"
-              disabled={refreshing}
-              onClick={async () => {
-                setRefreshing(true);
-                try {
-                  lists.setData(await api.refreshPlaylists());
-                } finally {
-                  setRefreshing(false);
-                }
-              }}
-            >
-              {refreshing ? "Loading…" : "Load playlists"}
-            </button>
-          )}
-        </div>
+        <main className="main">
+          <div className="page">
+            <State
+              kind="empty"
+              title="No playlists yet"
+              text={
+                ready
+                  ? "Metaphora hasn't read your playlists yet. Load them now; nothing is written to Navidrome until you sync."
+                  : "Connect Spotify and Navidrome on the Setup tab first."
+              }
+              action={
+                ready ? (
+                  <button
+                    className="btn primary"
+                    disabled={refreshing}
+                    onClick={async () => {
+                      setRefreshing(true);
+                      try {
+                        lists.setData(await api.refreshPlaylists());
+                      } finally {
+                        setRefreshing(false);
+                      }
+                    }}
+                  >
+                    {refreshing ? "Loading…" : "Load playlists"}
+                  </button>
+                ) : undefined
+              }
+            />
+          </div>
+        </main>
       </div>
     );
   }
@@ -342,11 +383,15 @@ function PlaylistDetail({
       </section>
       {tracks.data && tracks.data.length > 0 ? (
         <TrackTable tracks={tracks.data} numbered onChanged={tracks.reload} />
+      ) : tracks.loading && !tracks.data ? (
+        <State kind="loading" title="Loading tracks" />
       ) : (
         !tracks.loading && (
-          <div className="empty">
-            <p>Track matches show here after this playlist's first sync.</p>
-          </div>
+          <State
+            kind="empty"
+            title="No track matches yet"
+            text="Track matches show here after this playlist's first sync."
+          />
         )
       )}
     </>

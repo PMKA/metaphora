@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from metaphora.acquire.download import Downloader
 from metaphora.acquire.inbox import InboxImporter
 from metaphora.acquire.lidarr import LidarrClient
+from metaphora.acquire.resolve_store import ResolveRunner
 from metaphora.acquire.tags import FileTags
 from metaphora.acquire.tidal import TidalFetcher
 from metaphora.config import Settings
@@ -46,6 +47,7 @@ class Services:
         self.importer: InboxImporter | None = None
         self.downloader: Downloader | None = None
         self.tidal: TidalFetcher | None = None
+        self.resolve_runner: ResolveRunner | None = None
         self.lidarr: LidarrClient | None = None
         self.scheduler: Scheduler | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -82,6 +84,7 @@ class Services:
             # without asking Spotify for anything.
             self._tasks.append(asyncio.create_task(self._startup_rematch(), name="startup-rematch"))
         self.tidal = TidalFetcher(s)
+        self.resolve_runner = ResolveRunner(self.db, self.tidal)
         if s.import_enabled:
             assert s.inbox_dir and s.library_dir
             dedup = self._navidrome_dedup()
@@ -168,6 +171,8 @@ class Services:
             self.importer.stop()
         if self.downloader:
             await self.downloader.stop()
+        if self.resolve_runner:
+            await self.resolve_runner.stop()
         if self.tidal:
             await self.tidal.close()
         for t in self._tasks:

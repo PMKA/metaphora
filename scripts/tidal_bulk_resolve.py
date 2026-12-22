@@ -5,13 +5,16 @@ Reads the queueable unmatched playlist tracks from Metaphora's SQLite database
 (unmatched tracks with a Spotify URL in an enabled, present playlist and no
 manual override, with Spotify's real duration and ISRC) and resolves each one
 with the app's resolver unchanged (ISRC sanity check, Dolby Atmos skip, version
-and length rules). It writes a review CSV plus ``summary.md`` to the output
-directory and does not queue, download or modify anything in the database
-(opened read-only).
+and length rules). Each decision is written to the ``resolve_results`` table
+(shared with the app's Matches review) and a review CSV plus ``summary.md`` are
+written to the output directory; nothing is queued or downloaded.
 
-Results are appended to ``<out>/tidal-dry-resolve.state.jsonl``; running the
-same command with the same ``--out`` resumes and skips tracks already in that
-journal. Tidal API requests are spaced to at most ``--max-requests-per-minute``
+A re-run skips rows that are already current in the resolve store (same
+resolver version and younger than ``--max-age-days``); pass ``--force`` (or
+``--fresh``) to resolve them again. Results are also appended to
+``<out>/tidal-dry-resolve.state.jsonl``, which is a crash-recovery aid only: a
+journaled row that never reached the database is merged in on the next run.
+Tidal API requests are spaced to at most ``--max-requests-per-minute``
 (default 100) and rate-limit (429/403 abuse) or transient errors are retried
 with exponential backoff.
 
@@ -40,7 +43,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +52,13 @@ import httpx
 # Repo import: run from the repo root with `uv run python scripts/tidal_bulk_resolve.py ...`
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from metaphora.acquire.resolve_store import (
+    RESOLVE_MAX_AGE_DAYS,
+    REASON_BUCKETS,
+    reason_bucket,
+)
 from metaphora.acquire.tidal import (
+    RESOLVER_VERSION,
     ResolveOutcome,
     TidalApi,
     TidalAuth,
@@ -119,19 +128,7 @@ WHERE t.target_id IS NULL
 ORDER BY lower(t.title), t.source_id
 """
 
-REASON_BUCKETS = {
-    "No Tidal search results": "no_match",
-    "no close match": "no_match",
-    "nothing to compare": "no_match",
-    "only Dolby Atmos-only Tidal candidates": "atmos_only",
-    "only ISRC-conflicting Tidal candidates": "isrc_conflict",
-    "only ISRC-length-conflicting Tidal candidates": "isrc_length_conflict",
-    "only ISRC-conflicting or length-conflicting Tidal candidates": "isrc_conflict_or_length",
-    "different length": "different length",
-    "different artist": "different artist",
-    "different version": "different version",
-    "two close candidates": "ambiguous",
-}
+REASON_BUCKETS  # noqa: B018 - re-exported for callers of this script; see resolve_store
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +165,7 @@ class MissingTrack:
 
 @dataclass(slots=True)
 class Result:
-    """One resolved track, as stored in the journal and the CSV."""
+    """One resolved track, as stored in the journal, the CSV and the resolve store."""
 
     decision: str  # "match" | "refuse"
     method: str = ""
@@ -176,6 +173,8 @@ class Result:
     reason: str = ""
     tidal: dict[str, Any] | None = None
     rejected: list[dict[str, Any]] = field(default_factory=list)
+    resolver_version: int | None = None
+    resolved_at: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -185,6 +184,8 @@ class Result:
             "reason": self.reason,
             "tidal": self.tidal,
             "rejected": self.rejected,
+            "resolver_version": self.resolver_version,
+            "resolved_at": self.resolved_at,
         }
 
     @classmethod
@@ -195,6 +196,8 @@ class Result:
         score = data.get("score")
         tidal = data.get("tidal")
         rejected = data.get("rejected")
+        version = data.get("resolver_version")
+        resolved_at = data.get("resolved_at")
         return cls(
             decision=str(decision),
             method=str(data.get("method") or ""),
@@ -204,6 +207,8 @@ class Result:
             rejected=[c for c in rejected if isinstance(c, dict)]
             if isinstance(rejected, list)
             else [],
+            resolver_version=int(version) if isinstance(version, (int, float)) else None,
+            resolved_at=str(resolved_at) if isinstance(resolved_at, str) else None,
         )
 
 
@@ -407,6 +412,168 @@ def load_missing(db_path: Path) -> list[MissingTrack]:
         )
         for row in rows
     ]
+
+
+# -- resolve store in the database ----------------------------------------------------
+
+
+def _utc_text(value: datetime) -> str:
+    return value.astimezone(UTC).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def _parse_utc(text: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def ensure_resolve_table(db_path: Path) -> None:
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        exists = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='resolve_results'"
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise SystemExit(f"cannot read database {db_path}: {exc}") from exc
+    finally:
+        con.close()
+    if not exists:
+        raise SystemExit(
+            f"{db_path} has no resolve_results table: start Metaphora once so it migrates the "
+            "database, then re-run"
+        )
+
+
+def db_current(
+    db_path: Path, *, now: datetime, max_age_days: float, force: bool = False
+) -> set[str]:
+    """Tracks whose stored decision is current (same resolver version and fresh enough)."""
+    if force:
+        return set()
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT source_id, resolver_version, resolved_at FROM resolve_results"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise SystemExit(f"cannot read resolve_results from {db_path}: {exc}") from exc
+    finally:
+        con.close()
+    cutoff = (now - timedelta(days=max_age_days)) if max_age_days > 0 else None
+    current: set[str] = set()
+    for source_id, version, resolved_at in rows:
+        if version != RESOLVER_VERSION or cutoff is None:
+            continue
+        at = _parse_utc(resolved_at)
+        if at is not None and at >= cutoff:
+            current.add(str(source_id))
+    return current
+
+
+def load_db_results(db_path: Path, missing_ids: set[str]) -> dict[str, Result]:
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT source_id, decision, method, score, reason, tidal_id, tidal_title, "
+            "tidal_artist, tidal_duration_s, tidal_isrc, resolver_version, resolved_at "
+            "FROM resolve_results"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise SystemExit(f"cannot read resolve_results from {db_path}: {exc}") from exc
+    finally:
+        con.close()
+    results: dict[str, Result] = {}
+    for row in rows:
+        source_id = str(row["source_id"])
+        if source_id not in missing_ids:
+            continue
+        tidal = None
+        if row["tidal_id"]:
+            tidal = {
+                "id": str(row["tidal_id"]),
+                "title": str(row["tidal_title"] or ""),
+                "artist": str(row["tidal_artist"] or ""),
+                "duration_s": row["tidal_duration_s"],
+                "isrc": row["tidal_isrc"],
+            }
+        results[source_id] = Result(
+            decision=str(row["decision"]),
+            method=str(row["method"] or ""),
+            score=float(row["score"]) if row["score"] is not None else None,
+            reason=str(row["reason"] or ""),
+            tidal=tidal,
+            resolver_version=int(row["resolver_version"] or 0),
+            resolved_at=str(row["resolved_at"]),
+        )
+    return results
+
+
+def write_resolution(
+    db_path: Path, source_id: str, result: Result, *, resolved_at: datetime
+) -> None:
+    """Upsert one resolve row; an existing row keeps its ``ignored`` skip flag."""
+    tidal = result.tidal or {}
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO resolve_results (source_id, decision, method, score, reason, tidal_id, "
+            "tidal_title, tidal_artist, tidal_duration_s, tidal_isrc, resolver_version, "
+            "resolved_at, ignored) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) "
+            "ON CONFLICT(source_id) DO UPDATE SET decision=excluded.decision, "
+            "method=excluded.method, score=excluded.score, reason=excluded.reason, "
+            "tidal_id=excluded.tidal_id, tidal_title=excluded.tidal_title, "
+            "tidal_artist=excluded.tidal_artist, tidal_duration_s=excluded.tidal_duration_s, "
+            "tidal_isrc=excluded.tidal_isrc, resolver_version=excluded.resolver_version, "
+            "resolved_at=excluded.resolved_at",
+            (
+                source_id,
+                result.decision,
+                result.method,
+                result.score,
+                result.reason[:200],
+                str(tidal.get("id")) if tidal.get("id") else None,
+                str(tidal.get("title") or "")[:500] or None if tidal else None,
+                str(tidal.get("artist") or "")[:500] or None if tidal else None,
+                tidal.get("duration_s"),
+                str(tidal.get("isrc")) if tidal.get("isrc") else None,
+                result.resolver_version or RESOLVER_VERSION,
+                _utc_text(resolved_at),
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def merge_journal_into_db(db_path: Path, journal: dict[str, Result], missing_ids: set[str]) -> int:
+    """Import current-version journal entries that are missing or newer in the database."""
+    if not journal:
+        return 0
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        existing = {
+            str(r[0]): _parse_utc(r[1])
+            for r in con.execute("SELECT source_id, resolved_at FROM resolve_results")
+        }
+    finally:
+        con.close()
+    merged = 0
+    for source_id, result in journal.items():
+        if source_id not in missing_ids or source_id in existing:
+            continue
+        if result.resolver_version != RESOLVER_VERSION or not result.resolved_at:
+            continue
+        at = _parse_utc(result.resolved_at)
+        if at is None:
+            continue
+        write_resolution(db_path, source_id, result, resolved_at=at)
+        merged += 1
+    return merged
 
 
 # -- results and journal ------------------------------------------------------------
@@ -769,13 +936,26 @@ def build_resolver(args: argparse.Namespace) -> tuple[TidalResolver, TidalApi | 
 async def run(args: argparse.Namespace) -> int:
     db_path = args.db or Path(os.environ.get("METAPHORA_DATA_DIR") or "/data") / "metaphora.db"
     missing = load_missing(db_path)
+    missing_ids = {m.source_id for m in missing}
+    ensure_resolve_table(db_path)
     out_dir = Path(args.out)
     state_path = out_dir / STATE_NAME
     if args.fresh:
         with contextlib.suppress(FileNotFoundError):
             state_path.unlink()
-    results = load_journal(state_path)
-    todo = [m for m in missing if m.source_id not in results]
+    journal = load_journal(state_path)
+    merged = merge_journal_into_db(db_path, journal, missing_ids)
+    if merged:
+        print(f"Recovered {merged} journaled result(s) into the resolve store")
+    force = bool(getattr(args, "force", False) or getattr(args, "fresh", False))
+    current = db_current(
+        db_path,
+        now=datetime.now(UTC),
+        max_age_days=float(getattr(args, "max_age_days", RESOLVE_MAX_AGE_DAYS)),
+        force=force,
+    )
+    results = load_db_results(db_path, missing_ids)
+    todo = [m for m in missing if m.source_id not in current]
     todo_run = todo[: args.limit] if args.limit and args.limit > 0 else todo
     already = len(missing) - len(todo)
     print(
@@ -837,8 +1017,23 @@ async def run(args: argparse.Namespace) -> int:
                 continue
             consecutive_errors = 0
             result = result_from_outcome(outcome)
+            resolved_at = datetime.now(UTC)
+            result.resolver_version = RESOLVER_VERSION
+            result.resolved_at = resolved_at.isoformat()
             results[track.source_id] = result
+            # Journal first (crash recovery), then the shared resolve store.
             append_journal(state_path, track.source_id, result)
+            try:
+                write_resolution(db_path, track.source_id, result, resolved_at=resolved_at)
+            except sqlite3.Error as exc:
+                print(
+                    f"Stopped at {track.source_id} {track.title!r}: cannot write the resolve "
+                    f"store ({exc}). The journal has this row; re-run once the database is "
+                    "writable.",
+                    file=sys.stderr,
+                )
+                exit_code = 1
+                break
             done_this_run += 1
             if result.decision == "match":
                 matched += 1
@@ -932,7 +1127,16 @@ def main(argv: list[str] | None = None) -> int:
         "--limit", type=int, default=0, help="resolve at most N not-yet-resolved tracks this run"
     )
     parser.add_argument(
-        "--fresh", action="store_true", help="discard the resume journal and start over"
+        "--fresh", action="store_true", help="discard the resume journal and re-resolve everything"
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="re-resolve rows that are already current in the store"
+    )
+    parser.add_argument(
+        "--max-age-days",
+        type=float,
+        default=RESOLVE_MAX_AGE_DAYS,
+        help="re-resolve stored rows older than N days (default %(default)s; 0 = always stale)",
     )
     parser.add_argument(
         "--max-requests-per-min",

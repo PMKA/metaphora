@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, type DownloadJob, type Track } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { TrackTable } from "./TrackTable";
+import { State } from "./State";
 
 export function MissingView({ lidarr }: { lidarr: boolean }) {
   const missing = useAsync(api.missing, []);
@@ -151,38 +152,43 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   return (
     <div className="body single">
       <main className="main">
-        <div className="page" style={{ maxWidth: "none", paddingBottom: 0 }}>
-          <h1 className="page-title">Missing from your library</h1>
-          <p className="page-sub">
-            {filtered.length === rows.length
-              ? `${rows.length} tracks across ${albums} albums`
-              : `${filtered.length} of ${rows.length} tracks across ${albums} albums`}
-            , from the playlists you sync.{" "}
-            <span className="hide-sm">
-              Buy or rip them, drop the files in the import folder, and they join their playlists on the next
-              sync.
-            </span>
-            {dlEnabled && (
-              <>
-                {" "}
-                Or download them — <b>Tidal FLAC first</b>
-                {settings.data?.spotify_enabled ? ", Spotify when enabled" : ", Spotify off"}.
-                Tracks without a confident match are left alone.
-              </>
-            )}
-            {dlEnabled && settings.data && !dlHealthy && (
-              <span className="status-failed">
-                {" "}
-                · no download source ready
-                {settings.data.tidal?.enabled && settings.data.tidal?.status !== "ready"
-                  ? ` (Tidal: ${settings.data.tidal.detail})`
-                  : ""}
-                {settings.data.spotify?.enabled && !settings.data.spotify?.healthy
-                  ? " (Spotify downloader unhealthy: check the spotify-lossless binary)"
-                  : ""}
-              </span>
-            )}
-          </p>
+        <div className="page wide" style={{ paddingBottom: 0 }}>
+          <header className="page-head">
+            <div>
+              <div className="eyebrow">Library gap</div>
+              <h1 className="page-title">Missing from your library</h1>
+              <p className="page-sub">
+                {filtered.length === rows.length
+                  ? `${rows.length} tracks across ${albums} albums`
+                  : `${filtered.length} of ${rows.length} tracks across ${albums} albums`}
+                , from the playlists you sync.{" "}
+                <span className="hide-sm">
+                  Buy or rip them, drop the files in the import folder, and they join their playlists on the next
+                  sync.
+                </span>
+                {dlEnabled && (
+                  <>
+                    {" "}
+                    Or download them — <b>Tidal FLAC first</b>
+                    {settings.data?.spotify_enabled ? ", Spotify when enabled" : ", Spotify off"}.
+                    Tracks without a confident match are left alone.
+                  </>
+                )}
+                {dlEnabled && settings.data && !dlHealthy && (
+                  <span className="status-failed">
+                    {" "}
+                    · no download source ready
+                    {settings.data.tidal?.enabled && settings.data.tidal?.status !== "ready"
+                      ? ` (Tidal: ${settings.data.tidal.detail})`
+                      : ""}
+                    {settings.data.spotify?.enabled && !settings.data.spotify?.healthy
+                      ? " (Spotify downloader unhealthy: check the spotify-lossless binary)"
+                      : ""}
+                  </span>
+                )}
+              </p>
+            </div>
+          </header>
           {dlEnabled && (
             <div className="dl-bar">
               <button
@@ -292,7 +298,20 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
             )}
           </div>
         </div>
-        {filtered.length > 0 ? (
+        {missing.loading && !missing.data ? (
+          <State kind="loading" title="Loading missing tracks" text="Reading your synced playlists…" />
+        ) : missing.error && !missing.data ? (
+          <State
+            kind="error"
+            title="Couldn't load missing tracks"
+            text={missing.error}
+            action={
+              <button type="button" className="btn" onClick={() => void missing.reload()}>
+                Try again
+              </button>
+            }
+          />
+        ) : filtered.length > 0 ? (
           <TrackTable
             tracks={filtered}
             showPlaylists
@@ -435,13 +454,29 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
           />
         ) : (
           !missing.loading && (
-            <div className="empty">
-              <p>
-                {hasFilter
-                  ? "No missing tracks match this filter."
-                  : "Nothing is missing. Every track in your synced playlists is in your library."}
-              </p>
-            </div>
+            <State
+              kind="empty"
+              title={hasFilter ? "No missing tracks match this filter" : "Nothing is missing"}
+              text={
+                hasFilter
+                  ? "Clear the playlist filter or search to see the rest."
+                  : "Every track in your synced playlists is in your library."
+              }
+              action={
+                hasFilter ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setPlaylistFilter("all");
+                      setQuery("");
+                    }}
+                  >
+                    Clear filter
+                  </button>
+                ) : undefined
+              }
+            />
           )
         )}
       </main>

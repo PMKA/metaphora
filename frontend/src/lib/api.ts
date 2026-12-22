@@ -198,6 +198,85 @@ export type DownloadPreview = {
   tidal: TidalMatch | null;
 };
 
+export type MatchRow = {
+  id: string;
+  title: string;
+  artists: string[];
+  album: string;
+  duration_ms: number | null;
+  isrc: string | null;
+  playlists: string[];
+  decision: "match" | "refuse" | string;
+  method: string;
+  score: number | null;
+  reason: string;
+  reason_key: string;
+  reason_label: string;
+  tidal_id: string | null;
+  tidal_title: string | null;
+  tidal_artist: string | null;
+  tidal_duration_s: number | null;
+  tidal_isrc: string | null;
+  resolver_version: number;
+  resolved_at: string;
+  ignored: boolean;
+  in_library: boolean;
+  job_status: string | null;
+  job_source: string | null;
+  job_provider_id: string | null;
+};
+
+export type MatchQueueResult = {
+  queued: number;
+  skipped_not_match: number;
+  skipped_ignored: number;
+  skipped_in_library: number;
+  skipped_already_queued: number;
+  skipped_same_tidal: number;
+  skipped_other: number;
+};
+
+export type ResolveStatus = {
+  running: boolean;
+  total: number;
+  done: number;
+  errors: number;
+  current: string;
+  started_at: string | null;
+  finished_at: string | null;
+  last_error: string;
+};
+
+export type DownloadProgress = {
+  queued: number;
+  running: number;
+  done: number;
+  failed: number;
+  refused: number;
+  skipped: number;
+  total: number;
+  done_last_hour: number;
+  per_hour: number;
+  eta_hours: number | null;
+  bytes_done_total: number;
+  avg_mb_per_track: number | null;
+  est_remaining_gb: number | null;
+  paused: boolean;
+  paused_until: string | null;
+  tidal_paused_until: string | null;
+  spotify_paused_until: string | null;
+  last_error: string;
+  last_error_title: string | null;
+  last_error_at: string | null;
+};
+
+export type PauseState = {
+  paused: boolean;
+  paused_until: string | null;
+  tidal_paused_until: string | null;
+  spotify_paused_until: string | null;
+};
+
 export type AuthState = {
   needs_setup: boolean;
   authenticated: boolean;
@@ -365,4 +444,19 @@ export const api = {
     tidal_quality?: "high" | "max";
   }) => call<DownloadSettings>("PUT", "/downloads/settings", s),
   tidalTest: () => call<TidalTest>("POST", "/downloads/tidal/test"),
+  matches: () => call<MatchRow[]>("GET", "/matches"),
+  matchSkip: (trackId: string, ignored: boolean) =>
+    call<void>("PATCH", `/matches/${encodeURIComponent(trackId)}`, { ignored }),
+  matchQueue: (track_ids?: string[]) =>
+    call<MatchQueueResult>("POST", "/matches/queue", track_ids ? { track_ids } : {}),
+  matchUnqueue: (trackId: string) =>
+    call<{ removed: number }>("POST", `/matches/${encodeURIComponent(trackId)}/unqueue`),
+  resolveStart: (track_ids?: string[], force = false) =>
+    call<{ started: boolean }>("POST", "/resolve", { track_ids: track_ids ?? null, force }),
+  resolveStatus: () => call<ResolveStatus>("GET", "/resolve/status"),
+  downloadProgress: () => call<DownloadProgress>("GET", "/downloads/progress"),
+  pauseDownloads: (source: "tidal" | "spotify" | "all" = "all", minutes = 60) =>
+    call<PauseState>("POST", "/downloads/pause", { source, minutes }),
+  resumeDownloads: (source: "tidal" | "spotify" | "all" = "all") =>
+    call<PauseState>("POST", "/downloads/resume", { source }),
 };

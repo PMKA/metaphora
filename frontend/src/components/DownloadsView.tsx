@@ -1,6 +1,8 @@
-import { api, type DownloadJob } from "../lib/api";
+import { useState } from "react";
+import { api, type DownloadJob, type DownloadProgress } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { when } from "../lib/format";
+import { State } from "./State";
 
 const LABEL: Record<DownloadJob["status"], string> = {
   queued: "Queued",
@@ -14,14 +16,14 @@ const LABEL: Record<DownloadJob["status"], string> = {
 };
 
 const CLASS: Record<DownloadJob["status"], string> = {
-  queued: "dim",
-  running: "status-running",
-  done: "status-ok",
-  failed: "status-failed",
-  no_flac: "status-partial",
-  not_found: "status-partial",
-  no_match: "status-partial",
-  skipped: "dim",
+  queued: "badge muted",
+  running: "badge active",
+  done: "badge ok",
+  failed: "badge bad",
+  no_flac: "badge warn",
+  not_found: "badge warn",
+  no_match: "badge warn",
+  skipped: "badge muted",
 };
 
 function sourceLabel(source: string): string {
@@ -52,6 +54,20 @@ function mb(bytes: number): string {
   if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${bytes} B`;
+}
+
+function gb(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+}
+
+function etaText(hours: number | null): string {
+  if (hours == null) return "—";
+  if (hours < 1) return `${Math.round(hours * 60)} min`;
+  const whole = Math.floor(hours);
+  const minutes = Math.round((hours - whole) * 60);
+  if (whole < 48) return `${whole} h ${String(minutes).padStart(2, "0")} m`;
+  return `${Math.floor(hours)} h`;
 }
 
 function elapsed(startedAt: string | null): string {
@@ -141,9 +157,119 @@ function Progress({ job }: { job: DownloadJob }) {
   );
 }
 
+function BatchPanel({
+  p,
+  busy,
+  onPause,
+  onResume,
+}: {
+  p: DownloadProgress | undefined;
+  busy: boolean;
+  onPause: () => void;
+  onResume: () => void;
+}) {
+  if (!p) return null;
+  const remaining = p.queued + p.running;
+  const settled = p.done + p.failed + p.refused + p.skipped;
+  const pct = p.total > 0 ? Math.round((settled / p.total) * 100) : 0;
+  const average = p.avg_mb_per_track;
+  return (
+    <section className="batch panel" aria-label="Batch progress">
+      <div className="batch-head">
+        <div>
+          <div className="eyebrow">Download queue</div>
+          <h2 className="batch-title">Batch progress</h2>
+        </div>
+        <div className="batch-controls">
+          {p.paused ? (
+            <button type="button" className="btn primary" disabled={busy} onClick={onResume}>
+              Resume downloads
+            </button>
+          ) : (
+            <button type="button" className="btn" disabled={busy} onClick={onPause}>
+              Pause for 1 h
+            </button>
+          )}
+        </div>
+      </div>
+
+      {p.paused && (
+        <p className="callout warn">
+          Queue paused{p.paused_until ? ` until ${new Date(p.paused_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+          {p.tidal_paused_until && p.spotify_paused_until ? " (Tidal and Spotify)" : p.tidal_paused_until ? " (Tidal)" : p.spotify_paused_until ? " (Spotify)" : ""}.
+          Downloads in progress finish their current track; nothing queued is lost.
+        </p>
+      )}
+
+      <div className="batch-bar">
+        <div className="progress-track" aria-label={`${pct}% of the queue settled`}>
+          <i style={{ width: `${pct}%` }} />
+        </div>
+        <span className="dl-progress-text">
+          {settled} of {p.total} settled · {pct}%
+        </span>
+      </div>
+
+      <div className="batch-stats">
+        <div className="stat-card">
+          <span className="stat-label">Queued</span>
+          <b className="stat-value">{p.queued}</b>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Downloading</span>
+          <b className="stat-value status-running">{p.running}</b>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Done</span>
+          <b className="stat-value status-ok">{p.done}</b>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Refused</span>
+          <b className="stat-value status-partial">{p.refused}</b>
+          <span className="stat-sub">no match or no FLAC</span>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Failed</span>
+          <b className="stat-value status-failed">{p.failed}</b>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Rate</span>
+          <b className="stat-value">{p.per_hour.toFixed(1)}<small>/h</small></b>
+          <span className="stat-sub">{p.done_last_hour} in the last hour</span>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">ETA</span>
+          <b className="stat-value">{etaText(p.eta_hours)}</b>
+          <span className="stat-sub">
+            {remaining > 0 ? `${remaining} track${remaining === 1 ? "" : "s"} left` : "queue clear"}
+          </span>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Downloaded</span>
+          <b className="stat-value">{gb(p.bytes_done_total)}</b>
+          <span className="stat-sub">
+            {average != null ? `${average.toFixed(1)} MB/track` : "no finished tracks yet"}
+            {p.est_remaining_gb != null && remaining > 0 ? ` · ~${p.est_remaining_gb.toFixed(2)} GB to go` : ""}
+          </span>
+        </div>
+      </div>
+
+      {p.last_error && (
+        <p className="callout bad batch-error" title={p.last_error}>
+          <b>Last error{p.last_error_title ? ` · ${p.last_error_title}` : ""}:</b> {p.last_error}
+          {p.last_error_at ? ` (${when(p.last_error_at)})` : ""}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function DownloadsView() {
   const jobs = useAsync(api.downloads, [], 2000);
+  const progress = useAsync(api.downloadProgress, [], 3000);
   const dlSettings = useAsync(api.downloadSettings, [], 10000);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [pauseError, setPauseError] = useState<string | null>(null);
   const tidalPaused = dlSettings.data?.tidal?.paused_until ?? null;
   const spotifyPaused = dlSettings.data?.spotify?.paused_until ?? null;
   const list = jobs.data ?? [];
@@ -159,80 +285,141 @@ export function DownloadsView() {
     job.status === "no_match" ||
     job.status === "no_flac";
 
+  const pause = async () => {
+    setPauseBusy(true);
+    setPauseError(null);
+    try {
+      await api.pauseDownloads("all", 60);
+      await progress.reload();
+      await dlSettings.reload();
+    } catch (e) {
+      setPauseError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPauseBusy(false);
+    }
+  };
+
+  const resume = async () => {
+    setPauseBusy(true);
+    setPauseError(null);
+    try {
+      await api.resumeDownloads("all");
+      await progress.reload();
+      await dlSettings.reload();
+    } catch (e) {
+      setPauseError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPauseBusy(false);
+    }
+  };
+
   return (
     <div className="body single">
       <main className="main">
-        <div className="page">
-          <h1 className="page-title">Downloads</h1>
-          <p className="page-sub">
-            Tracks fetched from Tidal (FLAC) or Spotify land in the import inbox, get tagged, then
-            file into your library and slot into their playlists on the next sync.
-            {active > 0 && (
-              <>
-                {" "}
-                <span className="status-running">
-                  {active} active — refreshing every couple of seconds.
-                </span>
-              </>
-            )}
-          </p>
-          {tidalPaused && (
-            <p className="status-partial">
-              Tidal is rate limiting downloads. Tidal jobs are paused and resume about{" "}
-              {new Date(tidalPaused).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })};
-              Spotify jobs (when enabled) keep running.
+        <div className="page wide">
+          <header className="page-head">
+            <div>
+              <div className="eyebrow">Tidal · Spotify</div>
+              <h1 className="page-title">Downloads</h1>
+              <p className="page-sub">
+                Tracks fetched from Tidal (FLAC) or Spotify land in the import inbox, get tagged,
+                then file into your library and slot into their playlists on the next sync.
+                {active > 0 && (
+                  <>
+                    {" "}
+                    <span className="status-running">
+                      {active} active — refreshing every couple of seconds.
+                    </span>
+                  </>
+                )}
+              </p>
+            </div>
+          </header>
+
+          <BatchPanel p={progress.data} busy={pauseBusy} onPause={() => void pause()} onResume={() => void resume()} />
+          {pauseError && (
+            <p className="callout bad" role="alert">
+              {pauseError}
             </p>
           )}
-          {spotifyPaused && (
-            <p className="status-partial">
-              Spotify is throttling downloads. Spotify jobs are paused and resume about{" "}
-              {new Date(spotifyPaused).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })};
-              nothing is lost.
-            </p>
+
+          {(tidalPaused || spotifyPaused) && !progress.data?.paused && (
+            <div className="panel">
+              {tidalPaused && (
+                <p className="callout warn">
+                  Tidal is rate limiting downloads. Tidal jobs are paused and resume about{" "}
+                  {new Date(tidalPaused).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}; Spotify
+                  jobs (when enabled) keep running.
+                </p>
+              )}
+              {spotifyPaused && (
+                <p className="callout warn">
+                  Spotify is throttling downloads. Spotify jobs are paused and resume about{" "}
+                  {new Date(spotifyPaused).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}; nothing
+                  is lost.
+                </p>
+              )}
+            </div>
           )}
-          {jobs.error && !jobs.data && <p className="status-failed">{jobs.error}</p>}
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th className="first">Track</th>
-                <th>Status</th>
-                <th className="hide-sm">Progress / result</th>
-                <th className="last hide-sm">Updated</th>
-              </tr>
-            </thead>
-            <tbody>
-              {list.map((j) => (
-                <tr key={`${j.id}-${j.source}`}>
-                  <td className="first">
-                    <div className="t-title">{j.title}</div>
-                    <div className="t-sub">
-                      {j.artists.join(", ")} · <span className="tag">{sourceLabel(j.source)}</span>{" "}
-                      <span className="tag">{j.quality}</span>
-                    </div>
-                    <MatchInfo job={j} />
-                  </td>
-                  <td className={CLASS[j.status]}>
-                    {LABEL[j.status]}{" "}
-                    {retryable(j) && (
-                      <button type="button" className="linkish" onClick={() => void retry(j)}>
-                        retry
-                      </button>
-                    )}
-                  </td>
-                  <td className="hide-sm show-card">
-                    <Progress job={j} />
-                  </td>
-                  <td className="last hide-sm nowrap dim" title={when(j.updated_at)}>
-                    {when(j.updated_at)}
-                  </td>
+
+          {jobs.loading && !jobs.data ? (
+            <State kind="loading" title="Loading downloads" text="Reading the download queue…" />
+          ) : jobs.error && !jobs.data ? (
+            <State
+              kind="error"
+              title="Couldn't load the download queue"
+              text={jobs.error}
+              action={
+                <button type="button" className="btn" onClick={() => void jobs.reload()}>
+                  Try again
+                </button>
+              }
+            />
+          ) : list.length === 0 ? (
+            <State
+              kind="empty"
+              title="No downloads yet"
+              text="Queue tracks from the Matches tab (Tidal resolves) or from a missing playlist track. They appear here with live progress."
+            />
+          ) : (
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th className="first">Track</th>
+                  <th>Status</th>
+                  <th className="hide-sm">Progress / result</th>
+                  <th className="last hide-sm">Updated</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-          {jobs.data && list.length === 0 && (
-            <p className="page-sub" style={{ marginTop: 16 }}>
-              No downloads yet. Queue one from the Missing tab.
-            </p>
+              </thead>
+              <tbody>
+                {list.map((j) => (
+                  <tr key={`${j.id}-${j.source}`}>
+                    <td className="first">
+                      <div className="t-title">{j.title}</div>
+                      <div className="t-sub">
+                        {j.artists.join(", ")} · <span className="badge muted">{sourceLabel(j.source)}</span>{" "}
+                        <span className="badge muted">{j.quality}</span>
+                      </div>
+                      <MatchInfo job={j} />
+                    </td>
+                    <td>
+                      <span className={CLASS[j.status]}>{LABEL[j.status]}</span>{" "}
+                      {retryable(j) && (
+                        <button type="button" className="linkish" onClick={() => void retry(j)}>
+                          retry
+                        </button>
+                      )}
+                    </td>
+                    <td className="hide-sm show-card">
+                      <Progress job={j} />
+                    </td>
+                    <td className="last hide-sm nowrap dim" title={when(j.updated_at)}>
+                      {when(j.updated_at)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           )}
         </div>
       </main>

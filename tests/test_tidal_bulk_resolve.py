@@ -372,15 +372,31 @@ def test_bulk_dry_resolve_writes_review_csv_and_summary(tmp_path: Path) -> None:
     assert "Download hours at 100 tracks/h cap: 0.04 h" in summary
     assert "Download size at 24 MB/track: 0.10 GB" in summary
 
-    # Dry resolve never queues, downloads or writes to the database.
+    # Dry resolve never queues or downloads, and only adds resolve store rows.
     con = sqlite3.connect(db_path)
     try:
         assert con.execute("SELECT count(*) FROM downloads").fetchone()[0] == 0
         assert (
             con.execute("SELECT target_id FROM tracks WHERE source_id = 's4'").fetchone()[0] is None
         )
+        store = {
+            r[0]: r[1:]
+            for r in con.execute(
+                "SELECT source_id, decision, method, score, reason, tidal_id, tidal_title, "
+                "tidal_artist, tidal_duration_s, resolver_version, resolved_at FROM resolve_results"
+            )
+        }
     finally:
         con.close()
+    assert set(store) == {"s1", "s2", "s3", "s4", "s5", "s10", "s12"}
+    s1_row = store["s1"]
+    assert s1_row[0] == "match" and s1_row[1] == "isrc" and s1_row[2] == 100.0
+    assert s1_row[3] == "" and s1_row[4] == "100" and s1_row[5] == "Fake Song"
+    assert s1_row[6] == "Fake Artist" and s1_row[7] == 200
+    assert s1_row[8] == 1 and s1_row[9]
+    s4_row = store["s4"]
+    assert s4_row[0] == "refuse" and s4_row[4] is None
+    assert s4_row[3] == "only Dolby Atmos-only Tidal candidates"
     assert not (tmp_path / "tiddl").exists()
 
 
@@ -494,6 +510,7 @@ def test_bulk_dry_resolve_uses_configured_fuzzy_min_score(tmp_path: Path) -> Non
     assert rows[0]["decision"] == "match" and rows[0]["method"] == "fuzzy"
 
     # The app's METAPHORA_FUZZY_MIN_SCORE setting moves the threshold here too.
+    # Cached rows are keyed by resolver version, so a changed threshold needs --force.
     out_strict = tmp_path / "out-strict"
     strict = run_script(
         "--db",
@@ -502,6 +519,7 @@ def test_bulk_dry_resolve_uses_configured_fuzzy_min_score(tmp_path: Path) -> Non
         str(out_strict),
         "--fixture",
         str(fixture),
+        "--force",
         env={**os.environ, "METAPHORA_FUZZY_MIN_SCORE": "99"},
     )
     assert strict.returncode == 0, strict.stderr + strict.stdout
@@ -800,3 +818,165 @@ async def test_paced_api_paces_every_underlying_request(tmp_path: Path) -> None:
             tracks = await api.by_isrc("TIDALISRC")
     assert [t.id for t in tracks] == ["111"]
     assert pacer.waits == 2
+
+
+def _seed_store_db(tmp_path: Path) -> Path:
+    db_path = tmp_path / "metaphora.db"
+    migrate(db_path)
+    con = sqlite3.connect(db_path)
+    try:
+        insert_playlist(con, "p1")
+        insert_track(con, "a1", title="Alpha Song", artists=("Alpha Artist",), duration_ms=200_000)
+        insert_track(con, "a2", title="Beta Song", artists=("Beta Artist",), duration_ms=200_000)
+        add_to_playlist(con, "p1", "a1", 0)
+        add_to_playlist(con, "p1", "a2", 1)
+        con.commit()
+    finally:
+        con.close()
+    return db_path
+
+
+def _two_track_fixture(tmp_path: Path, name: str = "two.json") -> Path:
+    return write_fixture(
+        tmp_path / name,
+        [
+            tidal_item(701, title="Alpha Song", artist="Alpha Artist", duration=200),
+            tidal_item(702, title="Beta Song", artist="Beta Artist", duration=200),
+        ],
+    )
+
+
+def test_bulk_dry_resolve_reuses_store_across_out_dirs_and_force_re_resolves(
+    tmp_path: Path,
+) -> None:
+    db_path = _seed_store_db(tmp_path)
+    out1 = tmp_path / "out1"
+    first = run_script(
+        "--db", str(db_path), "--out", str(out1), "--fixture", str(_two_track_fixture(tmp_path))
+    )
+    assert first.returncode == 0, first.stderr + first.stdout
+    assert "to resolve: 2" in first.stdout
+
+    # A fresh output directory (no journal) still skips the stored, current rows.
+    out2 = tmp_path / "out2"
+    empty = write_fixture(tmp_path / "empty.json", [])
+    second = run_script("--db", str(db_path), "--out", str(out2), "--fixture", str(empty))
+    assert second.returncode == 0, second.stderr + second.stdout
+    assert "already resolved: 2; to resolve: 0" in second.stdout
+    rows = {r["spotify_id"]: r for r in read_csv_rows(out2 / "tidal-dry-resolve.csv")}
+    assert rows["a1"]["decision"] == "match" and rows["a1"]["tidal_id"] == "701"
+    assert rows["a2"]["decision"] == "match" and rows["a2"]["tidal_id"] == "702"
+
+    # --force resolves them again even though they are current.
+    out3 = tmp_path / "out3"
+    forced = run_script(
+        "--db", str(db_path), "--out", str(out3), "--fixture", str(empty), "--force"
+    )
+    assert forced.returncode == 0, forced.stderr + forced.stdout
+    assert "to resolve: 2" in forced.stdout
+    con = sqlite3.connect(db_path)
+    try:
+        store = {
+            r[0]: (r[1], r[2], r[3])
+            for r in con.execute(
+                "SELECT source_id, decision, reason, tidal_id FROM resolve_results"
+            )
+        }
+    finally:
+        con.close()
+    assert store["a1"][0] == "refuse" and store["a1"][1] == "No Tidal search results"
+    assert store["a1"][2] is None
+
+    # Kept skip flags survive a re-resolve.
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("UPDATE resolve_results SET ignored = 1 WHERE source_id = 'a2'")
+        con.commit()
+    finally:
+        con.close()
+    run_script(
+        "--db", str(db_path), "--out", str(tmp_path / "out4"), "--fixture", str(empty), "--force"
+    )
+    con = sqlite3.connect(db_path)
+    try:
+        assert (
+            con.execute("SELECT ignored FROM resolve_results WHERE source_id = 'a2'").fetchone()[0]
+            == 1
+        )
+    finally:
+        con.close()
+
+
+def test_bulk_dry_resolve_re_resolves_old_or_older_version_rows(tmp_path: Path) -> None:
+    db_path = _seed_store_db(tmp_path)
+    out = tmp_path / "out"
+    empty = write_fixture(tmp_path / "empty.json", [])
+    first = run_script(
+        "--db", str(db_path), "--out", str(out), "--fixture", str(_two_track_fixture(tmp_path))
+    )
+    assert first.returncode == 0, first.stderr + first.stdout
+    assert "to resolve: 2" in first.stdout
+
+    # Old rows (past the max age) are resolved again.
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("UPDATE resolve_results SET resolved_at = '2020-01-01 00:00:00.000000'")
+        con.commit()
+    finally:
+        con.close()
+    stale = run_script("--db", str(db_path), "--out", str(out), "--fixture", str(empty))
+    assert stale.returncode == 0, stale.stderr + stale.stdout
+    assert "already resolved: 0; to resolve: 2" in stale.stdout
+
+    # A newer resolver version is never current either.
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("UPDATE resolve_results SET resolver_version = 0")
+        con.commit()
+    finally:
+        con.close()
+    versioned = run_script("--db", str(db_path), "--out", str(out), "--fixture", str(empty))
+    assert versioned.returncode == 0, versioned.stderr + versioned.stdout
+    assert "already resolved: 0; to resolve: 2" in versioned.stdout
+
+    # --max-age-days 0 treats everything as stale.
+    zero = run_script(
+        "--db", str(db_path), "--out", str(out), "--fixture", str(empty), "--max-age-days", "0"
+    )
+    assert zero.returncode == 0, zero.stderr + zero.stdout
+    assert "already resolved: 0; to resolve: 2" in zero.stdout
+
+
+def test_bulk_dry_resolve_merges_journal_rows_missing_from_the_store(tmp_path: Path) -> None:
+    db_path = _seed_store_db(tmp_path)
+    out = tmp_path / "out"
+    empty = write_fixture(tmp_path / "empty.json", [])
+    first = run_script(
+        "--db", str(db_path), "--out", str(out), "--fixture", str(_two_track_fixture(tmp_path))
+    )
+    assert first.returncode == 0, first.stderr + first.stdout
+    lines = (out / "tidal-dry-resolve.state.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    entry = json.loads(lines[0])
+    assert entry["resolver_version"] == 1 and entry["resolved_at"]
+    assert entry["spotify_id"] == "a1" and entry["tidal"]["id"] == "701"
+
+    # Simulate a crash after the journal append but before the database write.
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("DELETE FROM resolve_results WHERE source_id = 'a1'")
+        con.commit()
+    finally:
+        con.close()
+    second = run_script("--db", str(db_path), "--out", str(out), "--fixture", str(empty))
+    assert second.returncode == 0, second.stderr + second.stdout
+    assert "Recovered 1 journaled result(s) into the resolve store" in second.stdout
+    assert "already resolved: 2; to resolve: 0" in second.stdout
+    con = sqlite3.connect(db_path)
+    try:
+        row = con.execute(
+            "SELECT decision, tidal_id FROM resolve_results WHERE source_id = 'a1'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert row == ("match", "701")

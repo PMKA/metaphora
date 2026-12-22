@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from datetime import timedelta
 from typing import Annotated
 from urllib.parse import parse_qs, urlparse
 
@@ -11,9 +12,16 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
 
 from metaphora import __version__
-from metaphora.acquire.download import Downloader
+from metaphora.acquire.download import REFUSED_STATUSES, Downloader
 from metaphora.acquire.lidarr import LidarrError
 from metaphora.acquire.links import store_links
+from metaphora.acquire.resolve_store import (
+    queue_matches,
+    reason_bucket,
+    reason_label,
+    record_from_outcome,
+    upsert_record,
+)
 from metaphora.acquire.tidal import TidalError, TidalStatus
 from metaphora.api import schemas as S
 from metaphora.api.session import (
@@ -32,9 +40,11 @@ from metaphora.db.tables import (
     Override,
     Playlist,
     PlaylistTrack,
+    ResolveResult,
     Run,
     Track,
     User,
+    utcnow,
 )
 from metaphora.security import totp_uri
 from metaphora.services import Services
@@ -577,6 +587,9 @@ async def preview_downloads(body: S.DownloadPreviewIn, svc: Svc) -> list[S.Downl
         except TidalError as exc:
             out.append(base.model_copy(update={"decision": "error", "reason": str(exc)}))
             continue
+        record = record_from_outcome(t.source_id, outcome)
+        if record is not None:
+            await upsert_record(svc.db, record)
         if outcome.status == "matched" and outcome.match is not None:
             match = outcome.match
             out.append(
@@ -739,6 +752,287 @@ async def test_tidal_connection(svc: Svc) -> S.TidalTestOut:
         account=status.account,
         country=status.country,
     )
+
+
+# -- Matches (Tidal resolve review) ---------------------------------------------
+
+
+def _match_out(
+    r: ResolveResult, t: Track, playlists: list[str], job: Download | None
+) -> S.MatchOut:
+    refused = r.decision == "refuse"
+    return S.MatchOut(
+        id=t.source_id,
+        title=t.title,
+        artists=list(t.artists or []),
+        album=t.album or "",
+        duration_ms=t.duration_ms,
+        isrc=t.isrc,
+        playlists=playlists,
+        decision=r.decision,
+        method=r.method or "",
+        score=r.score,
+        reason=r.reason or "",
+        reason_key=reason_bucket(r.reason) if refused else "",
+        reason_label=reason_label(r.reason) if refused else "",
+        tidal_id=r.tidal_id,
+        tidal_title=r.tidal_title,
+        tidal_artist=r.tidal_artist,
+        tidal_duration_s=r.tidal_duration_s,
+        tidal_isrc=r.tidal_isrc,
+        resolver_version=r.resolver_version,
+        resolved_at=r.resolved_at,
+        ignored=r.ignored,
+        in_library=t.target_id is not None,
+        job_status=job.status if job else None,
+        job_source=job.source if job else None,
+        job_provider_id=job.provider_id if job else None,
+    )
+
+
+@router.get("/matches", response_model=list[S.MatchOut])
+async def matches(
+    svc: Svc,
+    decision: str | None = None,
+    method: str | None = None,
+    reason: str | None = None,
+    playlist: str | None = None,
+) -> list[S.MatchOut]:
+    """Stored Tidal resolve decisions, joined with the Spotify track and job state."""
+    async with svc.db.session() as s:
+        pairs = (
+            await s.execute(
+                select(ResolveResult, Track)
+                .join(Track, Track.source_id == ResolveResult.source_id)
+                .order_by(func.lower(Track.title), ResolveResult.source_id)
+            )
+        ).all()
+        ids = [t.source_id for _, t in pairs]
+        playlists_by: dict[str, list[str]] = {}
+        jobs_by: dict[str, Download] = {}
+        if ids:
+            pl_rows = (
+                await s.execute(
+                    select(PlaylistTrack.track_id, Playlist.name)
+                    .join(Playlist, Playlist.source_id == PlaylistTrack.playlist_id)
+                    .where(
+                        PlaylistTrack.track_id.in_(ids),
+                        Playlist.enabled.is_(True),
+                        Playlist.present.is_(True),
+                    )
+                    .order_by(func.lower(Playlist.name))
+                )
+            ).all()
+            for tid, name in pl_rows:
+                names = playlists_by.setdefault(tid, [])
+                if name not in names:
+                    names.append(name)
+            jobs = (
+                await s.scalars(
+                    select(Download)
+                    .where(Download.source_id.in_(ids))
+                    .order_by(Download.updated_at.desc())
+                )
+            ).all()
+            for j in jobs:
+                cur = jobs_by.get(j.source_id)
+                if cur is None or (
+                    cur.status not in ("queued", "running", "done")
+                    and j.status
+                    in (
+                        "queued",
+                        "running",
+                        "done",
+                    )
+                ):
+                    jobs_by[j.source_id] = j
+    out: list[S.MatchOut] = []
+    for r, t in pairs:
+        key = reason_bucket(r.reason) if r.decision == "refuse" else ""
+        if decision and r.decision != decision:
+            continue
+        if method and (r.method or "") != method:
+            continue
+        if reason and key != reason:
+            continue
+        names = playlists_by.get(t.source_id, [])
+        if playlist and playlist not in names:
+            continue
+        out.append(_match_out(r, t, names, jobs_by.get(t.source_id)))
+    return out
+
+
+@router.patch("/matches/{track_id}", status_code=204)
+async def patch_match(track_id: str, body: S.MatchIgnoredIn, svc: Svc) -> None:
+    async with svc.db.session() as s:
+        row = await s.get(ResolveResult, track_id)
+        if row is None:
+            raise HTTPException(404, "No resolve result for that track")
+        row.ignored = body.ignored
+
+
+@router.post("/matches/queue", response_model=S.MatchQueueOut)
+async def queue_match_rows(body: S.MatchQueueIn, svc: Svc) -> S.MatchQueueOut:
+    dl = _downloader(svc)
+    res = await queue_matches(svc.db, dl, body.track_ids)
+    return S.MatchQueueOut(
+        queued=res.queued,
+        skipped_not_match=res.skipped_not_match,
+        skipped_ignored=res.skipped_ignored,
+        skipped_in_library=res.skipped_in_library,
+        skipped_already_queued=res.skipped_already_queued,
+        skipped_same_tidal=res.skipped_same_tidal,
+        skipped_other=res.skipped_other,
+    )
+
+
+@router.post("/matches/{track_id}/unqueue", response_model=S.UnqueueOut)
+async def unqueue_match(track_id: str, svc: Svc) -> S.UnqueueOut:
+    async with svc.db.session() as s:
+        if await s.get(ResolveResult, track_id) is None and await s.get(Track, track_id) is None:
+            raise HTTPException(404, "No such track")
+        rows = (
+            await s.scalars(
+                select(Download).where(
+                    Download.source_id == track_id, Download.status.in_(("queued", "running"))
+                )
+            )
+        ).all()
+        removed = len(rows)
+        for row in rows:
+            await s.delete(row)
+    return S.UnqueueOut(removed=removed)
+
+
+@router.post("/resolve", status_code=202)
+async def start_resolve(svc: Svc, body: S.ResolveRequest | None = None) -> dict[str, bool]:
+    runner = svc.resolve_runner
+    if svc.tidal is None or runner is None:
+        raise HTTPException(400, "Tidal is not configured")
+    track_ids = body.track_ids if body else None
+    force = bool(body and body.force)
+    if not runner.start(track_ids, force=force):
+        raise HTTPException(409, "A resolve run is already going.")
+    await asyncio.sleep(0.02)
+    return {"started": True}
+
+
+@router.get("/resolve/status", response_model=S.ResolveStatusOut)
+async def resolve_status(svc: Svc) -> S.ResolveStatusOut:
+    runner = svc.resolve_runner
+    if runner is None:
+        return S.ResolveStatusOut(running=False, total=0, done=0, errors=0)
+    st = runner.status()
+    return S.ResolveStatusOut(
+        running=st.running,
+        total=st.total,
+        done=st.done,
+        errors=st.errors,
+        current=st.current,
+        started_at=st.started_at,
+        finished_at=st.finished_at,
+        last_error=st.last_error,
+    )
+
+
+# -- Batch download progress ----------------------------------------------------
+
+
+def _sources_for(source: str) -> list[str]:
+    return ["tidal", "spotify"] if source == "all" else [source]
+
+
+async def _pause_out(svc: Services) -> S.PauseOut:
+    dl = svc.downloader
+    tidal = await dl.paused_until("tidal") if dl else None
+    spotify = await dl.paused_until("spotify") if dl else None
+    times = [p for p in (tidal, spotify) if p is not None]
+    return S.PauseOut(
+        paused=bool(times),
+        paused_until=max(times) if times else None,
+        tidal_paused_until=tidal,
+        spotify_paused_until=spotify,
+    )
+
+
+@router.get("/downloads/progress", response_model=S.DownloadProgressOut)
+async def download_progress(svc: Svc) -> S.DownloadProgressOut:
+    async with svc.db.session() as s:
+        rows = list((await s.scalars(select(Download).order_by(Download.updated_at.desc()))).all())
+    now = utcnow()
+    since = now - timedelta(hours=1)
+    queued = running = done = failed = refused = skipped = 0
+    done_last_hour = 0
+    bytes_done_total = 0
+    last_error_row: Download | None = None
+    refused_statuses = tuple(REFUSED_STATUSES)
+    for r in rows:
+        status = r.status
+        if status == "queued":
+            queued += 1
+        elif status == "running":
+            running += 1
+        elif status == "done":
+            done += 1
+            bytes_done_total += int(r.bytes_done or 0)
+            if r.updated_at is not None and r.updated_at >= since:
+                done_last_hour += 1
+        elif status == "failed":
+            failed += 1
+        elif status == "skipped":
+            skipped += 1
+        elif status in refused_statuses:
+            refused += 1
+        if (
+            last_error_row is None
+            and r.error
+            and (status == "failed" or status in refused_statuses)
+        ):
+            last_error_row = r
+    avg_mb = bytes_done_total / done / 1_048_576 if done else None
+    remaining = queued + running
+    per_hour = float(done_last_hour)
+    eta_hours = round(remaining / per_hour, 2) if per_hour > 0 else None
+    est_remaining_gb = round(avg_mb * remaining / 1024, 3) if avg_mb is not None else None
+    pause = await _pause_out(svc)
+    return S.DownloadProgressOut(
+        queued=queued,
+        running=running,
+        done=done,
+        failed=failed,
+        refused=refused,
+        skipped=skipped,
+        total=len(rows),
+        done_last_hour=done_last_hour,
+        per_hour=per_hour,
+        eta_hours=eta_hours,
+        bytes_done_total=bytes_done_total,
+        avg_mb_per_track=round(avg_mb, 2) if avg_mb is not None else None,
+        est_remaining_gb=est_remaining_gb,
+        paused=pause.paused,
+        paused_until=pause.paused_until,
+        tidal_paused_until=pause.tidal_paused_until,
+        spotify_paused_until=pause.spotify_paused_until,
+        last_error=last_error_row.error if last_error_row else "",
+        last_error_title=last_error_row.title if last_error_row else None,
+        last_error_at=last_error_row.updated_at if last_error_row else None,
+    )
+
+
+@router.post("/downloads/pause", response_model=S.PauseOut)
+async def pause_downloads(body: S.PauseIn, svc: Svc) -> S.PauseOut:
+    dl = _downloader(svc)
+    for source in _sources_for(body.source):
+        await dl.pause(source, body.minutes)
+    return await _pause_out(svc)
+
+
+@router.post("/downloads/resume", response_model=S.PauseOut)
+async def resume_downloads(body: S.ResumeIn, svc: Svc) -> S.PauseOut:
+    dl = _downloader(svc)
+    for source in _sources_for(body.source):
+        await dl.resume(source)
+    return await _pause_out(svc)
 
 
 # -- Browser auth: setup, login, TOTP ------------------------------------------

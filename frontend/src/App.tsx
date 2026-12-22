@@ -9,10 +9,11 @@ import { ImportsView } from "./components/ImportsView";
 import { SetupView } from "./components/SetupView";
 import { AccountView } from "./components/AccountView";
 import { DownloadsView } from "./components/DownloadsView";
+import { MatchesView } from "./components/MatchesView";
 import { LoginView, SetupWizard, TotpChallenge } from "./components/AuthView";
 
-type Tab = "playlists" | "missing" | "downloads" | "imports" | "runs" | "setup" | "account";
-const TABS: Tab[] = ["playlists", "missing", "downloads", "imports", "runs", "setup", "account"];
+type Tab = "playlists" | "missing" | "matches" | "downloads" | "imports" | "runs" | "setup" | "account";
+const TABS: Tab[] = ["playlists", "missing", "matches", "downloads", "imports", "runs", "setup", "account"];
 const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 function readNotice(): { kind: "ok" | "bad"; text: string } | null {
@@ -119,6 +120,7 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
   const tabs: [Tab, string, number | null][] = [
     ["playlists", "Playlists", null],
     ["missing", "Missing", missingCount],
+    ["matches", "Matches", null],
     ["downloads", "Downloads", downloadCount || null],
     ...(s?.import_enabled ? ([["imports", "Imports", null]] as [Tab, string, null][]) : []),
     ["runs", "History", null],
@@ -132,7 +134,7 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
         <div className="wordmark">
           metaphora<span>.</span>
         </div>
-        <nav className="nav">
+        <nav className="nav" aria-label="Sections">
           {tabs.map(([key, label, count]) => (
             <button
               key={key}
@@ -145,14 +147,16 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
           ))}
         </nav>
         <div className="spacer" />
-        {s && <Connections status={s} />}
-        {s?.sync.schedule && (
-          <ScheduleControl schedule={s.sync.schedule} onSaved={status.reload} />
-        )}
-        {s && <SyncButton status={s} onStarted={status.reload} />}
-        <button className="btn quiet account-btn" onClick={() => setTab("account")} title="Account">
-          {username}
-        </button>
+        <div className="topbar-tools">
+          {s && <Connections status={s} />}
+          {s?.sync.schedule && (
+            <ScheduleControl schedule={s.sync.schedule} onSaved={status.reload} />
+          )}
+          {s && <SyncButton status={s} onStarted={status.reload} />}
+          <button className="btn quiet account-btn" onClick={() => setTab("account")} title="Account">
+            {username}
+          </button>
+        </div>
       </header>
       {s?.sync.cooldown_until && (
         <div className="notice warn">
@@ -170,6 +174,7 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
         <PlaylistsView syncing={!!s?.sync.running} ready={ready} onSync={status.reload} />
       )}
       {tab === "missing" && <MissingView lidarr={!!s?.lidarr_enabled} />}
+      {tab === "matches" && <MatchesView />}
       {tab === "downloads" && <DownloadsView />}
       {tab === "imports" && <ImportsView />}
       {tab === "runs" && <RunsView running={!!s?.sync.running} schedule={s?.sync.schedule ?? null} />}

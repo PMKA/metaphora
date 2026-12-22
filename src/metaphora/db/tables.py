@@ -170,6 +170,31 @@ class Download(Base):
     matched_label: Mapped[str | None] = mapped_column(String(500))
 
 
+class ResolveResult(Base):
+    """The latest Tidal resolve decision for one Spotify track.
+
+    Written by the app's preview/resolve paths and by the bulk dry-resolve
+    script, so a re-run only has to touch tracks that are new or stale. The
+    row is keyed by the Spotify track id; ``ignored`` is the person's skip
+    flag and is kept when the resolver rewrites a row.
+    """
+
+    __tablename__ = "resolve_results"
+    source_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    decision: Mapped[str] = mapped_column(String(16))  # match | refuse
+    method: Mapped[str] = mapped_column(String(16), default="")
+    score: Mapped[float | None] = mapped_column()
+    reason: Mapped[str] = mapped_column(String(200), default="")
+    tidal_id: Mapped[str | None] = mapped_column(String(200))
+    tidal_title: Mapped[str | None] = mapped_column(String(500))
+    tidal_artist: Mapped[str | None] = mapped_column(String(500))
+    tidal_duration_s: Mapped[int | None] = mapped_column(Integer)
+    tidal_isrc: Mapped[str | None] = mapped_column(String(32))
+    resolver_version: Mapped[int] = mapped_column(Integer, default=0)
+    resolved_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    ignored: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class User(Base):
     """A UI/API user: password hash, encrypted TOTP secret and hashed recovery codes."""
 
