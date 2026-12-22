@@ -920,7 +920,7 @@ async def test_fetcher_classifies_rate_limit_and_cant_stream(tmp_path: Path) -> 
 
     fetcher2, _ = make_fetcher(tmp_path, 'echo "Can\'t stream Fake Song (1)"\n')
     result2 = await fetcher2.download(track, match, "high", tmp_path / "stage2")
-    assert result2.status == "not_found"
+    assert result2.status == "not_streamable"
     await fetcher2.close()
 
 

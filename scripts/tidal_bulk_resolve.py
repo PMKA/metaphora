@@ -933,7 +933,82 @@ def build_resolver(args: argparse.Namespace) -> tuple[TidalResolver, TidalApi | 
     return TidalResolver(api, config), api
 
 
+async def verify_streamable(args: argparse.Namespace) -> int:
+    """Re-check stored matched rows for Tidal streamability and re-resolve flagged ones."""
+    db_path = args.db or Path(os.environ.get("METAPHORA_DATA_DIR") or "/data") / "metaphora.db"
+    missing = load_missing(db_path)
+    by_id = {m.source_id: m for m in missing}
+    ensure_resolve_table(db_path)
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT source_id, tidal_id FROM resolve_results "
+            "WHERE decision = 'matched' AND tidal_id IS NOT NULL "
+            "AND COALESCE(ignored, 0) = 0 ORDER BY source_id"
+        ).fetchall()
+    finally:
+        con.close()
+    resolver, api = build_resolver(args)
+    if api is None:
+        print("--verify-streamable needs a live Tidal API (do not use --fixture)", file=sys.stderr)
+        return 2
+    total = len(rows)
+    if args.limit and args.limit > 0:
+        rows = rows[: args.limit]
+    checked = flagged = updated = errors = 0
+    try:
+        for index, (source_id, tidal_id) in enumerate(rows, start=1):
+            track = by_id.get(str(source_id))
+            if track is None:
+                continue
+            try:
+                copy = await api.track(str(tidal_id))
+            except (TidalRateLimited, TidalUnauthorized):
+                raise
+            except TidalError as exc:
+                errors += 1
+                print(f"[{index}/{len(rows)}] {source_id}: error ({exc})", file=sys.stderr)
+                continue
+            checked += 1
+            if copy is None or copy.streamable:
+                continue
+            flagged += 1
+            try:
+                outcome = await resolver.resolve(track.as_track())
+            except (TidalRateLimited, TidalUnauthorized):
+                raise
+            except TidalError as exc:
+                errors += 1
+                print(
+                    f"[{index}/{len(rows)}] {source_id}: re-resolve error ({exc})", file=sys.stderr
+                )
+                continue
+            result = result_from_outcome(outcome)
+            write_resolution(db_path, track.source_id, result, resolved_at=datetime.now(UTC))
+            updated += 1
+            if updated == 1 or updated % max(1, args.progress_every) == 0:
+                new_id = result.tidal.get("id") if result.tidal else None
+                print(
+                    f"[{index}/{len(rows)}] {source_id}: {tidal_id} not streamable -> "
+                    f"{new_id or result.decision}"
+                )
+    except (TidalRateLimited, TidalUnauthorized) as exc:
+        print(f"Stopped early ({exc}); re-run to resume.", file=sys.stderr)
+        print(
+            f"Checked {checked}/{len(rows)} of {total} matched rows; "
+            f"{flagged} not streamable; {updated} updated; {errors} errors"
+        )
+        return 1
+    print(
+        f"Checked {checked}/{len(rows)} of {total} matched rows; "
+        f"{flagged} not streamable; {updated} updated; {errors} errors"
+    )
+    return 0
+
+
 async def run(args: argparse.Namespace) -> int:
+    if getattr(args, "verify_streamable", False):
+        return await verify_streamable(args)
     db_path = args.db or Path(os.environ.get("METAPHORA_DATA_DIR") or "/data") / "metaphora.db"
     missing = load_missing(db_path)
     missing_ids = {m.source_id for m in missing}
@@ -1131,6 +1206,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--force", action="store_true", help="re-resolve rows that are already current in the store"
+    )
+    parser.add_argument(
+        "--verify-streamable",
+        action="store_true",
+        help="re-check stored matched rows for Tidal streamability and re-resolve flagged copies",
     )
     parser.add_argument(
         "--max-age-days",

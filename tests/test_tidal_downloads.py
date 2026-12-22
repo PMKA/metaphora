@@ -21,7 +21,6 @@ from tests.tidal_helpers import (
     make_track,
     tidal_track,
     wait_for,
-    wait_until,
     write_auth,
     write_script,
 )
@@ -203,7 +202,7 @@ async def test_tidal_no_flac_falls_back_to_spotify(tmp_path: Path, db: Database)
     await fetcher.close()
 
 
-async def test_tidal_rate_limit_pauses_only_tidal(tmp_path: Path, db: Database) -> None:
+async def test_tidal_rate_limit_pauses_tidal_and_falls_back(tmp_path: Path, db: Database) -> None:
     await add_track(db, make_track("t1", isrc="SPOTIFYISRC", duration_ms=100))
     dl, _settings, fetcher = await make_env(
         db,
@@ -214,13 +213,16 @@ async def test_tidal_rate_limit_pauses_only_tidal(tmp_path: Path, db: Database) 
     assert await dl.enqueue(["t1"]) == 1
     await dl.start()
 
-    async def paused() -> bool:
-        r = await row(db, "t1", "tidal")
-        return r is not None and r.status == "queued" and r.error.startswith("Paused:")
-
-    await wait_until(paused)
+    limited = await wait_for(db, "t1", "rate_limited", source="tidal")
+    assert "paused" in limited.error.lower()
     assert await dl.paused_until("tidal") is not None
     assert await dl.paused_until("spotify") is None
+    # One attempt per source: the rate-limited Tidal row falls to Spotify.
+    fallback = await wait_for(db, "t1", "done", source="spotify")
+    assert [(a["source"], a["status"]) for a in fallback.attempts] == [
+        ("tidal", "rate_limited"),
+        ("spotify", "ok"),
+    ]
     await dl.stop()
 
     # Spotify jobs still run while Tidal is paused.
@@ -240,7 +242,7 @@ async def test_tidal_rate_limit_pauses_only_tidal(tmp_path: Path, db: Database) 
     await dl.start()
     await wait_for(db, "t2", "done", source="spotify")
     still = await row(db, "t1", "tidal")
-    assert still is not None and still.status == "queued"
+    assert still is not None and still.status == "rate_limited"
     await dl.stop()
     await fetcher.close()
 

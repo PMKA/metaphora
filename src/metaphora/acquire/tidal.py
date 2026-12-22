@@ -26,13 +26,16 @@ import shutil
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 import mutagen
 from mutagen.flac import FLAC, Picture
+from rapidfuzz import fuzz
 
+from metaphora.acquire.sources import QualityOption, declared_qualities
 from metaphora.acquire.tags import read_tags, write_full_tags
 from metaphora.config import Settings
 from metaphora.core.matching import (
@@ -41,6 +44,7 @@ from metaphora.core.matching import (
     MatcherConfig,
     artist_keys,
     clean_title,
+    version_words,
 )
 from metaphora.core.models import LibraryTrack, MatchMethod, SourceTrack
 from metaphora.db.tables import Track
@@ -72,6 +76,15 @@ _UNAVAILABLE_RE = re.compile(
     r"can'?t\s*stream|not\s+available|unavailable|does\s+not\s+exist|track\s+not\s+found|\b404\b",
     re.IGNORECASE,
 )
+_NOT_STREAMABLE_RE = re.compile(
+    r"can(?:'t|not)\s*stream|not\s+streamable|won'?t\s+stream|cannot\s+be\s+streamed|"
+    r"licen[cs]ed\s+elsewhere",
+    re.IGNORECASE,
+)
+
+
+def is_tidal_not_streamable(text: str) -> bool:
+    return bool(_NOT_STREAMABLE_RE.search(text))
 
 
 def is_tidal_rate_limit(text: str) -> bool:
@@ -203,6 +216,13 @@ class TidalAuth:
         self._reload_if_changed()
         return self._cached
 
+    def last_refreshed_at(self) -> datetime | None:
+        """mtime of auth.json: when the session was last written/refreshed."""
+        try:
+            return datetime.fromtimestamp(self.path.stat().st_mtime, tz=UTC)
+        except OSError:
+            return None
+
     def state(self) -> TidalAuthState:
         session = self.session()
         if session is None:
@@ -242,6 +262,14 @@ class TidalTrack:
     album_total: int | None = None
     cover_id: str | None = None
     audio_modes: tuple[str, ...] = ()
+    audio_quality: str = ""
+    stream_ready: bool | None = None
+    allow_streaming: bool | None = None
+
+    @property
+    def streamable(self) -> bool:
+        """False only when Tidal explicitly flags this copy as not streamable."""
+        return self.stream_ready is not False and self.allow_streaming is not False
 
     @property
     def artist(self) -> str:
@@ -283,6 +311,18 @@ def _audio_modes(value: Any) -> tuple[str, ...]:
     if not isinstance(value, list):
         return ()
     return tuple(str(mode).strip() for mode in value if isinstance(mode, str) and mode.strip())
+
+
+def _audio_quality(data: dict[str, Any]) -> str:
+    quality = str(data.get("audioQuality") or "").strip()
+    meta = data.get("mediaMetadata")
+    if isinstance(meta, dict):
+        tags = meta.get("tags")
+        if isinstance(tags, list) and any(str(tag).upper() == "HIRES_LOSSLESS" for tag in tags):
+            quality = quality or "HIRES_LOSSLESS"
+        elif not quality:
+            quality = str(meta.get("audioQuality") or "").strip()
+    return quality
 
 
 def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
@@ -327,6 +367,11 @@ def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
         disc_number=data.get("volumeNumber") if isinstance(data.get("volumeNumber"), int) else None,
         cover_id=_clean_cover_id(album_data.get("cover")),
         audio_modes=_audio_modes(data.get("audioModes")),
+        audio_quality=_audio_quality(data),
+        stream_ready=data.get("streamReady") if isinstance(data.get("streamReady"), bool) else None,
+        allow_streaming=(
+            data.get("allowStreaming") if isinstance(data.get("allowStreaming"), bool) else None
+        ),
     )
 
 
@@ -352,6 +397,7 @@ class TidalApi:
         self._proxy = proxy
         self._refresh_timeout = refresh_timeout
         self._refreshing: asyncio.Lock = asyncio.Lock()
+        self._refresh_failed_at: float | None = None
 
     # -- token / refresh ------------------------------------------------------
 
@@ -360,7 +406,14 @@ class TidalApi:
         async with self._refreshing:
             state = self.auth.state()
             if state.status == "signed_in" and not force:
+                self._refresh_failed_at = None
                 return True
+            if (
+                self._refresh_failed_at is not None
+                and not force
+                and time.monotonic() - self._refresh_failed_at < 60.0
+            ):
+                return False
             if state.session is None or not state.session.has_refresh:
                 return False
             binary = self._bin_path() if self._bin_path else None
@@ -385,12 +438,16 @@ class TidalApi:
                     proc.kill()
                     await proc.wait()
                     log.warning("tiddl auth refresh failed (exit %s)", proc.returncode)
+                    self._refresh_failed_at = time.monotonic()
                     return False
             except OSError as exc:
                 log.warning("Could not run tiddl auth refresh: %s", exc)
+                self._refresh_failed_at = time.monotonic()
                 return False
             self.auth._stamp = None  # force a reload of the rewritten auth.json
-            return self.auth.state().status == "signed_in"
+            ok = self.auth.state().status == "signed_in"
+            self._refresh_failed_at = None if ok else time.monotonic()
+            return ok
 
     async def _token_and_country(self) -> tuple[str, str]:
         state = self.auth.state()
@@ -483,6 +540,16 @@ class TidalApi:
         """A cheap authenticated call used by the Setup 'Test connection' button."""
         await self.search("a", limit=1)
 
+    async def subscription(self) -> dict[str, Any]:
+        """Account plan / highest quality (best effort, used by the format menu)."""
+        _, country = await self._token_and_country()
+        session = self.auth.session()
+        if session is None:
+            return {}
+        return await self._get_json(
+            f"{API_V1}/users/{session.user_id}/subscription", {"countryCode": country}
+        )
+
 
 # -- resolution ----------------------------------------------------------------
 
@@ -497,6 +564,13 @@ class TidalMatch:
     @property
     def label(self) -> str:
         return self.track.label
+
+
+@dataclass(frozen=True, slots=True)
+class TidalAlternative:
+    track: TidalTrack
+    same_recording: bool
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -620,12 +694,37 @@ class TidalResolver:
                 if sane:
                     index = LibraryIndex(t.as_library_track() for t in sane)
                     result = Matcher(index, self.config).match(source)
+                    chosen = (
+                        next(
+                            (
+                                t
+                                for t in sane
+                                if result.matched
+                                and result.track is not None
+                                and t.id == result.track.target_id
+                            ),
+                            None,
+                        )
+                        if result.matched
+                        else None
+                    )
+                    if chosen is not None and not chosen.streamable:
+                        # Prefer a streamable copy of the same recording when Tidal flags one not.
+                        streamable = [t for t in sane if t.streamable]
+                        if streamable:
+                            r2 = Matcher(
+                                LibraryIndex(t.as_library_track() for t in streamable),
+                                self.config,
+                            ).match(source)
+                            if r2.matched and r2.track is not None:
+                                chosen = next(t for t in streamable if t.id == r2.track.target_id)
+                                result = r2
                     if (
-                        result.matched
+                        chosen is not None
+                        and result.matched
                         and result.method == MatchMethod.ISRC
                         and result.track is not None
                     ):
-                        chosen = next(t for t in sane if t.id == result.track.target_id)
                         return ResolveOutcome(
                             "matched",
                             TidalMatch(chosen.id, "isrc", 100.0, chosen),
@@ -703,6 +802,16 @@ class TidalResolver:
         result = Matcher(index, self.config).match(source)
         if result.matched and result.track is not None:
             chosen = next(t for t in candidates if t.id == result.track.target_id)
+            if not chosen.streamable:
+                # Never pick a flagged copy when a streamable equivalent passes the rules.
+                streamable = [t for t in candidates if t.streamable]
+                if streamable:
+                    r2 = Matcher(
+                        LibraryIndex(t.as_library_track() for t in streamable), self.config
+                    ).match(source)
+                    if r2.matched and r2.track is not None:
+                        chosen = next(t for t in streamable if t.id == r2.track.target_id)
+                        result = r2
             if result.method == MatchMethod.ISRC:
                 method = "isrc"
             elif result.method == MatchMethod.EXACT:
@@ -725,6 +834,93 @@ class TidalResolver:
             rejected.append(RejectedCandidate(rejected_track, candidate.reason or reason))
         return ResolveOutcome("no_match", reason=reason, rejected=tuple(rejected))
 
+    async def alternatives(
+        self, track: Track, exclude_ids: set[str] | None = None
+    ) -> list[TidalAlternative]:
+        """Other Tidal candidates worth offering after the chosen copy cannot be fetched.
+
+        ``same_recording`` is True only for the same ISRC within the exact duration
+        tolerance (safe to switch to silently). Everything else is another edition
+        (longer, live/remaster/remix, different ISRC) and needs a person to choose.
+        """
+        exclude = {i for i in (exclude_ids or set()) if i}
+        source = self._source_track(track)
+        src_isrc = (track.isrc or "").strip().upper()
+        checker = Matcher(LibraryIndex(()), self.config)
+        pool: list[TidalTrack] = []
+        seen: set[str] = set(exclude)
+
+        def add(items: list[TidalTrack]) -> None:
+            for t in items:
+                if not t.id or t.id in seen or t.atmos_only:
+                    continue
+                seen.add(t.id)
+                pool.append(t)
+
+        if src_isrc:
+            try:
+                add(await self.api.by_isrc(src_isrc))
+            except (TidalRateLimited, TidalUnauthorized):
+                raise
+            except TidalError:
+                pass
+        query = " ".join(p for p in (track.title, source.primary_artist) if p).strip()
+        try:
+            found = await self.api.search(query, limit=15) if query else []
+            if not found and source.primary_artist:
+                found = await self.api.search(track.title, limit=15)
+            add(found)
+        except (TidalRateLimited, TidalUnauthorized):
+            raise
+        except TidalError:
+            pass
+
+        src_base = " ".join(
+            w for w in clean_title(track.title).split() if w not in version_words(track.title)
+        )
+        src_artists = artist_keys(source.artists)
+        out: list[TidalAlternative] = []
+        for t in pool:
+            cand_base = " ".join(
+                w for w in clean_title(t.title).split() if w not in version_words(t.title)
+            )
+            title_sim = max(
+                fuzz.ratio(src_base, cand_base), fuzz.token_sort_ratio(src_base, cand_base)
+            )
+            cand_artists = artist_keys(t.artists)
+            artist_sim = max(
+                (fuzz.token_sort_ratio(a, b) for a in src_artists for b in cand_artists),
+                default=0.0,
+            )
+            if title_sim < self.config.fuzzy_min_score or artist_sim < self.config.fuzzy_min_artist:
+                continue
+            same_isrc = bool(src_isrc) and (t.isrc or "").strip().upper() == src_isrc
+            within = _within_duration(
+                track.duration_ms, t.duration_s, self.config.exact_duration_tolerance_s
+            )
+            sanity = checker.isrc_sanity_problem(source, t.as_library_track())
+            if same_isrc and not sanity and within:
+                out.append(TidalAlternative(t, True, "same ISRC"))
+                continue
+            reasons: list[str] = []
+            if t.duration_s is not None and track.duration_ms is not None:
+                diff = t.duration_s - track.duration_ms / 1000.0
+                if abs(diff) > self.config.exact_duration_tolerance_s:
+                    reasons.append(f"{diff:+.0f} s")
+            extra_versions = version_words(t.title) - version_words(track.title)
+            if extra_versions:
+                reasons.append(" ".join(sorted(extra_versions)).title().replace("Rmx", "Remix"))
+            if not reasons:
+                if sanity:
+                    reasons.append(sanity)
+                elif not same_isrc and t.isrc:
+                    reasons.append("different ISRC")
+                else:
+                    reasons.append("another edition")
+            out.append(TidalAlternative(t, False, ", ".join(reasons)))
+        out.sort(key=lambda a: (not a.same_recording, a.reason))
+        return out
+
 
 # -- fetch and verification ----------------------------------------------------
 
@@ -739,6 +935,9 @@ class TidalStatus:
     account: str | None = None
     country: str | None = None
     detail: str = ""
+    expires_at: datetime | None = None
+    last_refreshed_at: datetime | None = None
+    refresh_available: bool = False
 
     @property
     def healthy(self) -> bool:
@@ -746,9 +945,177 @@ class TidalStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class TidalLoginState:
+    """State of an in-app Tidal device-code login (never holds a token)."""
+
+    state: Literal["idle", "pending", "done", "failed", "cancelled", "expired"]
+    url: str | None = None
+    code: str | None = None
+    detail: str = ""
+    started_at: datetime | None = None
+
+
+class TidalDeviceLogin:
+    """Runs ``tiddl auth login`` and exposes only the link.tidal.com URL/code.
+
+    The token is written by tiddl into ``$TIDDL_PATH/auth.json``; nothing here
+    reads or exposes it. Only one login process runs at a time.
+    """
+
+    TIMEOUT_S = 600.0
+    _URL_RE = re.compile(r"https?://link\.tidal\.com/([A-Za-z0-9_-]+)")
+
+    def __init__(self, auth: TidalAuth, tiddl_dir: Path, proxy: str | None = None) -> None:
+        self.auth = auth
+        self.tiddl_dir = tiddl_dir
+        self.proxy = proxy
+        self._state = TidalLoginState("idle")
+        self._task: asyncio.Task[None] | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._lock = asyncio.Lock()
+
+    def state(self) -> TidalLoginState:
+        return self._state
+
+    async def start(self, binary: Path) -> TidalLoginState:
+        async with self._lock:
+            if self._task is not None and not self._task.done():
+                return self._state
+            self._state = TidalLoginState(
+                "pending",
+                detail="Starting Tidal sign-in…",
+                started_at=datetime.now(UTC),
+            )
+            self._task = asyncio.create_task(self._run(binary), name="tidal-login")
+        # Give the CLI a moment to print the link so the first response has it.
+        for _ in range(40):
+            if self._state.url is not None or self._state.state != "pending":
+                break
+            await asyncio.sleep(0.05)
+        return self._state
+
+    async def cancel(self) -> TidalLoginState:
+        async with self._lock:
+            proc = self._proc
+            task = self._task
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if self._state.state == "pending":
+            self._state = TidalLoginState(
+                "cancelled", detail="Tidal sign-in cancelled", started_at=self._state.started_at
+            )
+        return self._state
+
+    async def close(self) -> None:
+        await self.cancel()
+
+    async def _run(self, binary: Path) -> None:
+        env = dict(os.environ)
+        env["TIDDL_PATH"] = str(self.tiddl_dir)
+        env.update(_proxy_env(self.proxy))
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(binary),
+                "auth",
+                "login",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+            )
+        except OSError as exc:
+            self._state = TidalLoginState(
+                "failed",
+                detail=f"Could not start tiddl auth login: {exc.__class__.__name__}",
+                started_at=self._state.started_at,
+            )
+            return
+        self._proc = proc
+        stdout = proc.stdout
+        assert stdout is not None
+
+        async def read_output() -> None:
+            while True:
+                raw = await stdout.readline()
+                if not raw:
+                    return
+                if self._state.url is None:
+                    match = self._URL_RE.search(raw.decode(errors="replace"))
+                    if match:
+                        self._state = TidalLoginState(
+                            "pending",
+                            url=match.group(0),
+                            code=match.group(1),
+                            detail="Open the link and finish signing in on Tidal",
+                            started_at=self._state.started_at,
+                        )
+
+        reader = asyncio.create_task(read_output())
+        timed_out = False
+        try:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=self.TIMEOUT_S)
+            except TimeoutError:
+                timed_out = True
+                proc.kill()
+                await proc.wait()
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+            raise
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+            self._proc = None
+
+        if timed_out:
+            self._state = TidalLoginState(
+                "expired",
+                url=self._state.url,
+                code=self._state.code,
+                detail="Tidal sign-in timed out — start again",
+                started_at=self._state.started_at,
+            )
+            return
+        self.auth._stamp = None
+        if self.auth.state().status == "signed_in":
+            self._state = TidalLoginState(
+                "done", detail="Signed in to Tidal", started_at=self._state.started_at
+            )
+        elif proc.returncode == 0:
+            self._state = TidalLoginState(
+                "failed",
+                detail="tiddl finished but no Tidal session was written",
+                started_at=self._state.started_at,
+            )
+        else:
+            self._state = TidalLoginState(
+                "failed",
+                detail=f"Tidal sign-in failed (tiddl exit {proc.returncode})",
+                started_at=self._state.started_at,
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class TidalDownload:
     status: Literal[
-        "done", "no_flac", "not_found", "no_match", "rate_limited", "auth_error", "failed"
+        "done",
+        "no_flac",
+        "not_found",
+        "not_streamable",
+        "no_match",
+        "rate_limited",
+        "auth_error",
+        "failed",
     ]
     reason: str = ""
     path: Path | None = None
@@ -801,8 +1168,11 @@ class TidalFetcher:
         self.resolver = resolver or TidalResolver(
             self.api, MatcherConfig(fuzzy_min_score=settings.fuzzy_min_score)
         )
+        self.login = TidalDeviceLogin(self.auth, self.dir, settings.download_proxy)
+        self._qualities_cache: tuple[float, int, list[QualityOption]] | None = None
 
     async def close(self) -> None:
+        await self.login.close()
         if self._owns_http:
             await self.http.aclose()
 
@@ -818,9 +1188,13 @@ class TidalFetcher:
     def configured(self) -> bool:
         return self.binary_path() is not None and self.auth.session() is not None
 
-    async def status(self) -> TidalStatus:
-        binary = self.binary_path()
-        state = self.auth.state()
+    def _status_from_state(
+        self,
+        state: TidalAuthState,
+        binary: Path | None,
+        *,
+        detail: str | None = None,
+    ) -> TidalStatus:
         session = state.session
         account = session.user_id if session else None
         country = None
@@ -828,6 +1202,13 @@ class TidalFetcher:
             country = session.country_code
         if self.settings.tidal_country:
             country = self.settings.tidal_country.upper()
+        expires_at = (
+            datetime.fromtimestamp(session.expires_at, tz=UTC)
+            if session is not None and session.expires_at
+            else None
+        )
+        last_refreshed = self.auth.last_refreshed_at()
+        refresh_available = bool(session is not None and session.has_refresh)
         if binary is None:
             return TidalStatus(
                 "missing_binary",
@@ -838,6 +1219,9 @@ class TidalFetcher:
                 account,
                 country,
                 "tiddl binary not found in the container",
+                expires_at,
+                last_refreshed,
+                refresh_available,
             )
         if state.status == "not_signed_in":
             return TidalStatus(
@@ -848,7 +1232,10 @@ class TidalFetcher:
                 True,
                 None,
                 country,
-                "Not signed in — run the tiddl login in the container",
+                "Not signed in — use Sign in to Tidal in Setup",
+                None,
+                last_refreshed,
+                False,
             )
         if state.status == "expired":
             return TidalStatus(
@@ -859,7 +1246,10 @@ class TidalFetcher:
                 True,
                 account,
                 country,
-                "Session expired — run tiddl auth login in the container",
+                detail or "Session expired and could not be refreshed — sign in to Tidal again",
+                expires_at,
+                last_refreshed,
+                refresh_available,
             )
         return TidalStatus(
             "ready",
@@ -869,8 +1259,100 @@ class TidalFetcher:
             True,
             account,
             country,
-            f"Signed in as user {account}" + (f", {country}" if country else ""),
+            detail or f"Signed in as user {account}" + (f", {country}" if country else ""),
+            expires_at,
+            last_refreshed,
+            refresh_available,
         )
+
+    async def status(self) -> TidalStatus:
+        binary = self.binary_path()
+        state = self.auth.state()
+        if (
+            binary is not None
+            and state.status == "expired"
+            and state.session is not None
+            and state.session.has_refresh
+        ):
+            # Access tokens last a few hours; refresh before calling it expired.
+            refreshed = await self.api.refresh_if_needed()
+            state = self.auth.state()
+            if not refreshed and state.status == "expired":
+                return self._status_from_state(
+                    state,
+                    binary,
+                    detail="Session expired and refresh failed — sign in to Tidal again",
+                )
+        return self._status_from_state(state, binary)
+
+    async def qualities(self) -> list[QualityOption]:
+        """Formats this account can fetch; declared list is the fallback.
+
+        Best effort: asks Tidal for the account's subscription and marks the
+        hi-res option unavailable unless the plan includes HiFi Plus / HI_RES.
+        """
+        declared = declared_qualities("tidal")
+        if self.binary_path() is None or self.auth.session() is None:
+            return declared
+        now = time.monotonic()
+        try:
+            auth_stamp = self.auth.path.stat().st_mtime_ns
+        except OSError:
+            auth_stamp = 0
+        if self._qualities_cache is not None:
+            cached_at, cached_stamp, cached_options = self._qualities_cache
+            if cached_stamp == auth_stamp and now - cached_at < 300.0:
+                return list(cached_options)
+        try:
+            data = await self.api.subscription()
+        except Exception:
+            return declared
+        highest = str(data.get("highestSoundQuality") or "").upper()
+        status = str(data.get("status") or "").upper()
+        premium = bool(data.get("premiumAccess"))
+        if not highest and not status:
+            return declared
+        active = status == "ACTIVE" or premium
+        hi_res = any(key in highest for key in ("HI_RES", "HI_RES_LOSSLESS", "MASTER"))
+        lossless = hi_res or "LOSSLESS" in highest
+        out: list[QualityOption] = []
+        for option in declared:
+            if option.id == "high":
+                out.append(
+                    QualityOption(
+                        option.id,
+                        option.label,
+                        option.note,
+                        available=lossless if active else None,
+                    )
+                )
+            elif option.id == "max":
+                out.append(
+                    QualityOption(
+                        option.id,
+                        option.label,
+                        option.note + ("" if hi_res else " (account plan does not include it)")
+                        if active
+                        else option.note,
+                        available=hi_res if active else False,
+                    )
+                )
+            else:
+                out.append(option)
+        self._qualities_cache = (now, auth_stamp, list(out))
+        return out
+
+    async def start_login(self) -> TidalLoginState:
+        binary = self.binary_path()
+        if binary is None:
+            return TidalLoginState("failed", detail="tiddl binary not found in the container")
+        return await self.login.start(binary)
+
+    def login_state(self) -> TidalLoginState:
+        return self.login.state()
+
+    async def cancel_login(self) -> TidalLoginState:
+        return await self.login.cancel()
 
     async def test_connection(self) -> tuple[bool, TidalStatus, str]:
         status = await self.status()
@@ -891,6 +1373,14 @@ class TidalFetcher:
 
     async def resolve(self, track: Track) -> ResolveOutcome:
         return await self.resolver.resolve(track)
+
+    async def alternatives(
+        self, track: Track, exclude_ids: set[str] | None = None
+    ) -> list[TidalAlternative]:
+        return await self.resolver.alternatives(track, exclude_ids)
+
+    async def track(self, track_id: str) -> TidalTrack | None:
+        return await self.api.track(track_id)
 
     async def download(
         self,
@@ -993,7 +1483,11 @@ class TidalFetcher:
                 return TidalDownload("rate_limited", detail)
             if is_tidal_auth_error(text):
                 return TidalDownload("auth_error", detail)
-            if is_tidal_unavailable(text) or "can't stream" in text.casefold():
+            if is_tidal_not_streamable(text) or "can't stream" in text.casefold():
+                return TidalDownload(
+                    "not_streamable", "Tidal won't stream this track — licensed elsewhere"
+                )
+            if is_tidal_unavailable(text):
                 return TidalDownload("not_found", "Tidal cannot stream this track")
             return TidalDownload("failed", detail)
 
@@ -1021,6 +1515,10 @@ class TidalFetcher:
             return TidalDownload("auth_error", self._first_match(text, _AUTH_RE) or detail)
         if is_tidal_rate_limit(text):
             return TidalDownload("rate_limited", self._first_match(text, _RATE_RE) or detail)
+        if is_tidal_not_streamable(text):
+            return TidalDownload(
+                "not_streamable", "Tidal won't stream this track — licensed elsewhere"
+            )
         if is_tidal_unavailable(text):
             return TidalDownload("not_found", "Tidal does not carry this track")
         return TidalDownload("failed", detail)
