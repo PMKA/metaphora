@@ -80,3 +80,61 @@ def test_migration_0003_adds_track_enrichment_columns(tmp_path: Path) -> None:
     assert not NEW_COLUMNS & _columns(db_path)
     assert not PROGRESS_COLUMNS & _download_columns(db_path)
     assert not {"users", "sessions", "settings"} & _tables(db_path)
+
+
+def _pk_columns(db_path: Path, table: str) -> list[str]:
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute(f"PRAGMA table_info({table})").fetchall()
+    finally:
+        con.close()
+    return [str(r[1]) for r in sorted((r for r in rows if r[5]), key=lambda r: r[5])]
+
+
+def test_migration_0006_download_source_composite_pk(tmp_path: Path) -> None:
+    db_path = tmp_path / "old.db"
+    cfg = _config(db_path)
+    command.upgrade(cfg, "0005")
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO downloads (source_id, url, title, artists, quality, status, error, "
+            "created_at, updated_at) VALUES "
+            "('sp1', 'https://open.spotify.com/track/sp1', 'Song', '[\"Band\"]', 'flac', "
+            "'done', '', '2026-01-01', '2026-01-01')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    command.upgrade(cfg, "head")
+    assert {"source", "provider_id", "matched_by", "match_score", "matched_label"} <= (
+        _download_columns(db_path)
+    )
+    assert _pk_columns(db_path, "downloads") == ["source_id", "source"]
+    con = sqlite3.connect(db_path)
+    try:
+        row = con.execute("SELECT source_id, source, status FROM downloads").fetchone()
+        assert row == ("sp1", "spotify", "done")
+        # Same source_id can now also carry a Tidal row.
+        con.execute(
+            "INSERT INTO downloads (source_id, source, url, title, artists, quality, status, "
+            "error, created_at, updated_at) VALUES "
+            "('sp1', 'tidal', 'https://open.spotify.com/track/sp1', 'Song', '[\"Band\"]', "
+            "'high', 'queued', '', '2026-01-02', '2026-01-02')"
+        )
+        con.commit()
+        count = con.execute("SELECT COUNT(*) FROM downloads").fetchone()[0]
+        assert count == 2
+    finally:
+        con.close()
+
+    command.downgrade(cfg, "0005")
+    assert not {"source", "provider_id", "matched_by"} & _download_columns(db_path)
+    assert _pk_columns(db_path, "downloads") == ["source_id"]
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute("SELECT source_id FROM downloads").fetchall()
+    finally:
+        con.close()
+    assert rows == [("sp1",)]

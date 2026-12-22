@@ -106,10 +106,11 @@ export type LibraryHit = { id: string; label: string; duration: number | null };
 
 export type DownloadJob = {
   id: string;
+  source: "spotify" | "tidal" | string;
   title: string;
   artists: string[];
   quality: string;
-  status: "queued" | "running" | "done" | "failed" | "no_flac";
+  status: "queued" | "running" | "done" | "failed" | "no_flac" | "not_found" | "no_match" | "skipped";
   error: string;
   file_name: string | null;
   bytes_done: number | null;
@@ -117,8 +118,33 @@ export type DownloadJob = {
   bitrate: number | null;
   started_at: string | null;
   dest_path: string | null;
+  provider_id: string | null;
+  matched_by: string | null;
+  match_score: number | null;
+  matched_label: string | null;
   created_at: string;
   updated_at: string;
+};
+
+export type TidalStatus = {
+  enabled: boolean;
+  healthy: boolean;
+  paused_until: string | null;
+  configured: boolean;
+  signed_in: boolean;
+  expired: boolean;
+  binary: boolean;
+  status: "ready" | "not_signed_in" | "expired" | "missing_binary" | string;
+  detail: string;
+  account: string | null;
+  country: string | null;
+  quality: string;
+};
+
+export type SpotifyStatus = {
+  enabled: boolean;
+  healthy: boolean;
+  paused_until: string | null;
 };
 
 export type DownloadSettings = {
@@ -131,6 +157,45 @@ export type DownloadSettings = {
   max_auto: number;
   gap_seconds: number;
   paused_until: string | null;
+  sources: string[];
+  spotify_enabled: boolean;
+  tidal_enabled: boolean;
+  tidal_quality: string;
+  tidal_hourly_cap: number;
+  tidal: TidalStatus;
+  spotify: SpotifyStatus;
+};
+
+export type TidalTest = {
+  ok: boolean;
+  status: string;
+  detail: string;
+  account: string | null;
+  country: string | null;
+};
+
+export type TidalMatch = {
+  provider_id: string;
+  title: string;
+  artist: string;
+  album: string;
+  duration_s: number | null;
+  isrc: string | null;
+  method: string;
+  score: number;
+  label: string;
+};
+
+export type DownloadPreview = {
+  id: string;
+  title: string;
+  artists: string[];
+  album: string;
+  duration_ms: number | null;
+  isrc: string | null;
+  decision: "match" | "not_found" | "no_match" | "already_in_library" | "duplicate_job" | "error" | string;
+  reason: string;
+  tidal: TidalMatch | null;
 };
 
 export type AuthState = {
@@ -170,6 +235,10 @@ export type UiSettings = {
   import_multidisc: "flat" | "subfolder";
   import_subdir: string;
   import_nd_dedup: boolean;
+  tidal_status: string;
+  tidal_signed_in: boolean;
+  tidal_account: string | null;
+  tidal_country: string | null;
 };
 
 let csrfToken: string | null = null;
@@ -280,9 +349,20 @@ export const api = {
   spotifyDisconnect: () => call<void>("POST", "/auth/spotify/disconnect"),
   lidarrWant: (artist: string, album: string) => call<{ message: string }>("POST", "/lidarr/want", { artist, album }),
   downloads: () => call<DownloadJob[]>("GET", "/downloads"),
-  downloadQueue: (body: { track_ids?: string[]; playlist_ids?: string[]; quality?: string }) =>
+  downloadQueue: (body: { track_ids?: string[]; playlist_ids?: string[]; quality?: string; retry?: boolean }) =>
     call<{ queued: number }>("POST", "/downloads", body),
+  downloadPreview: (track_ids: string[]) =>
+    call<DownloadPreview[]>("POST", "/downloads/preview", { track_ids }),
   downloadSettings: () => call<DownloadSettings>("GET", "/downloads/settings"),
-  setDownloadSettings: (s: { quality?: string; auto?: boolean; workers?: number; max_auto?: number }) =>
-    call<DownloadSettings>("PUT", "/downloads/settings", s),
+  setDownloadSettings: (s: {
+    quality?: string;
+    auto?: boolean;
+    workers?: number;
+    max_auto?: number;
+    sources?: ("tidal" | "spotify")[];
+    spotify_enabled?: boolean;
+    tidal_enabled?: boolean;
+    tidal_quality?: "high" | "max";
+  }) => call<DownloadSettings>("PUT", "/downloads/settings", s),
+  tidalTest: () => call<TidalTest>("POST", "/downloads/tidal/test"),
 };

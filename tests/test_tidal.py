@@ -1,0 +1,498 @@
+"""Tidal API client, resolver (matcher reuse) and tiddl fetcher."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import httpx
+import pytest
+import respx
+from mutagen.flac import FLAC
+
+from metaphora.acquire.tags import read_tags
+from metaphora.acquire.tidal import (
+    TidalApi,
+    TidalAuth,
+    TidalFetcher,
+    TidalMatch,
+    TidalRateLimited,
+    TidalResolver,
+    TidalTrack,
+    TidalUnauthorized,
+    is_tidal_auth_error,
+    is_tidal_rate_limit,
+)
+from metaphora.core.matching import MatcherConfig
+from tests.tidal_helpers import (
+    FakeApi,
+    make_settings,
+    make_tagged_flac,
+    make_track,
+    tidal_track,
+    ttl,
+    write_auth,
+    write_script,
+)
+
+API_V1 = "https://api.tidal.com/v1"
+API_V2 = "https://openapi.tidal.com/v2"
+
+
+def v1_track(track_id: int = 111, **overrides: object) -> dict[str, object]:
+    data: dict[str, object] = {
+        "id": track_id,
+        "title": "Fake Song",
+        "duration": 200,
+        "isrc": "TIDALISRC",
+        "trackNumber": 2,
+        "volumeNumber": 1,
+        "artist": {"id": 1, "name": "Fake Artist"},
+        "artists": [{"id": 1, "name": "Fake Artist"}],
+        "album": {"id": 9, "title": "Album", "cover": "a1-b2-c3"},
+    }
+    data.update(overrides)
+    return data
+
+
+# -- API client -------------------------------------------------------------------
+
+
+async def test_api_uses_v2_isrc_lookup_then_v1_track_details(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl", token="SECRET-TOKEN-XYZ")
+    auth = TidalAuth(tmp_path / "tiddl")
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            v2 = mock.get(f"{API_V2}/tracks").mock(
+                return_value=httpx.Response(200, json={"data": [{"id": "111"}]})
+            )
+            v1 = mock.get(f"{API_V1}/tracks/111").mock(
+                return_value=httpx.Response(200, json=v1_track())
+            )
+            tracks = await api.by_isrc("TIDALISRC")
+    assert len(tracks) == 1
+    track = tracks[0]
+    assert track.id == "111" and track.title == "Fake Song"
+    assert track.artists == ("Fake Artist",) and track.album == "Album"
+    assert track.isrc == "TIDALISRC" and track.duration_s == 200
+    assert track.cover_id == "a1-b2-c3"
+    assert v2.calls[0].request.headers["authorization"] == "Bearer SECRET-TOKEN-XYZ"
+    assert v2.calls[0].request.headers["accept"] == "application/vnd.api+json"
+    assert v2.calls[0].request.url.params["filter[isrc]"] == "TIDALISRC"
+    assert v1.calls[0].request.url.params["countryCode"] == "NZ"
+
+
+async def test_api_search_maps_results_and_appends_version(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/search").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "tracks": {
+                            "items": [
+                                v1_track(222, title="Fake Song", version="Live"),
+                                v1_track(333, title="Other", isrc="OTHER"),
+                            ]
+                        }
+                    },
+                )
+            )
+            tracks = await api.search("Fake Song Fake Artist", limit=5)
+    assert [t.id for t in tracks] == ["222", "333"]
+    assert tracks[0].title == "Fake Song (Live)"
+    assert tracks[1].title == "Other"
+
+
+async def test_api_429_and_401_classification(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/search").mock(return_value=httpx.Response(429, text="slow down"))
+            with pytest.raises(TidalRateLimited):
+                await api.search("x")
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/search").mock(return_value=httpx.Response(401, text="expired"))
+            with pytest.raises(TidalUnauthorized):
+                await api.search("x")
+
+
+async def test_api_refreshes_expired_token_with_tiddl(tmp_path: Path) -> None:
+    tiddl_dir = tmp_path / "tiddl"
+    write_auth(tiddl_dir, token="OLD", expires_at=ttl(-10), refresh_token="R1")
+    script = write_script(
+        tmp_path / "tiddl-bin",
+        'printf \'{"token":"NEW","refresh_token":"R2","expires_at":%s,'
+        '"user_id":"12345","country_code":"NZ"}\' "$(( $(date +%s) + 3600 ))" '
+        '> "$TIDDL_PATH/auth.json"\n',
+    )
+    auth = TidalAuth(tiddl_dir)
+    assert auth.state().status == "expired"
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http, bin_path=lambda: script, tiddl_dir=tiddl_dir)
+        with respx.mock(assert_all_called=True) as mock:
+            route = mock.get(f"{API_V1}/search").mock(
+                return_value=httpx.Response(200, json={"tracks": {"items": []}})
+            )
+            await api.search("x")
+    assert route.calls[0].request.headers["authorization"] == "Bearer NEW"
+    assert auth.state().status == "signed_in"
+
+
+async def test_api_refreshes_forced_after_401(tmp_path: Path) -> None:
+    tiddl_dir = tmp_path / "tiddl"
+    write_auth(tiddl_dir, token="OLD", expires_at=ttl(3600), refresh_token="R1")
+    script = write_script(
+        tmp_path / "tiddl-bin",
+        'printf \'{"token":"REFRESHED","refresh_token":"R2","expires_at":%s,'
+        '"user_id":"12345","country_code":"NZ"}\' "$(( $(date +%s) + 3600 ))" '
+        '> "$TIDDL_PATH/auth.json"\n',
+    )
+    auth = TidalAuth(tiddl_dir)
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http, bin_path=lambda: script, tiddl_dir=tiddl_dir)
+        with respx.mock(assert_all_called=True) as mock:
+            route = mock.get(f"{API_V1}/search").mock(
+                side_effect=[
+                    httpx.Response(401, text="unauthorized"),
+                    httpx.Response(200, json={"tracks": {"items": []}}),
+                ]
+            )
+            await api.search("x")
+    assert [c.request.headers["authorization"] for c in route.calls] == [
+        "Bearer OLD",
+        "Bearer REFRESHED",
+    ]
+
+
+async def test_api_token_never_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    write_auth(tmp_path / "tiddl", token="SUPERSECRET-TOKEN-9")
+    auth = TidalAuth(tmp_path / "tiddl")
+    caplog.set_level(logging.DEBUG)
+    assert auth.state().status == "signed_in"
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock() as mock:
+            mock.get(f"{API_V1}/search").mock(return_value=httpx.Response(401, text="no"))
+            with pytest.raises(TidalUnauthorized):
+                await api.search("x")
+    assert "SUPERSECRET-TOKEN-9" not in caplog.text
+
+
+def test_error_classifiers() -> None:
+    assert is_tidal_rate_limit("API Error: Too many requests, 429/0")
+    assert is_tidal_rate_limit("Abuse detected, 403/0")
+    assert not is_tidal_rate_limit("Auth Token is missing. Use `tiddl auth login`")
+    assert is_tidal_auth_error("Auth Token is missing. Use `tiddl auth login`")
+    assert is_tidal_auth_error("401 Unauthorized")
+
+
+# -- resolver (matcher reuse) -------------------------------------------------------
+
+
+async def test_resolver_isrc_hit_within_duration() -> None:
+    track = make_track(isrc="ABC123", duration_ms=200_000)
+    api = FakeApi(
+        by_isrc={"ABC123": [tidal_track("111", isrc="ABC123", duration_s=200)]},
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert (out.match.provider_id, out.match.method, out.match.score) == ("111", "isrc", 100.0)
+
+
+async def test_resolver_isrc_lookup_error_falls_through_to_search() -> None:
+    from metaphora.acquire.tidal import TidalError
+
+    class BadIsrcApi(FakeApi):
+        async def by_isrc(self, isrc: str) -> list[TidalTrack]:
+            raise TidalError("bad request", status=400)
+
+    track = make_track(isrc="BAD-ISRC", title="Fake Song", duration_ms=200_000)
+    api = BadIsrcApi(default_search=[tidal_track("222", title="Fake Song", duration_s=200)])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None and out.match.provider_id == "222"
+
+
+async def test_resolver_isrc_duration_mismatch_falls_through_to_no_match() -> None:
+    track = make_track(isrc="ABC123", duration_ms=200_000, title="Fake Song")
+    api = FakeApi(
+        by_isrc={"ABC123": [tidal_track("111", isrc="ABC123", duration_s=230)]},
+        default_search=[tidal_track("222", duration_s=230, isrc="OTHER")],
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match"
+    assert "different length" in out.reason
+
+
+async def test_resolver_exact_hit() -> None:
+    track = make_track(isrc=None, title="Fake Song", duration_ms=200_000)
+    api = FakeApi(default_search=[tidal_track("222", title="Fake Song", duration_s=200)])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert out.match.provider_id == "222" and out.match.method == "exact"
+
+
+async def test_resolver_fuzzy_hit() -> None:
+    track = make_track(isrc=None, title="Colour of the Night", duration_ms=200_000, album="Album")
+    candidate = tidal_track("333", title="Color of the Night", duration_s=200, isrc="TID333")
+    api = FakeApi(default_search=[candidate])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert out.match.provider_id == "333" and out.match.method == "fuzzy"
+    assert out.match.score >= 90
+
+
+async def test_resolver_refuses_live_version_cross_match() -> None:
+    track = make_track(isrc=None, title="Fake Song (Live)", duration_ms=200_000)
+    api = FakeApi(default_search=[tidal_track("444", title="Fake Song", duration_s=200)])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match"
+    assert "different version" in out.reason
+
+
+async def test_resolver_refuses_duration_mismatch_and_records_reason() -> None:
+    track = make_track(isrc=None, title="Fake Song", duration_ms=200_000)
+    api = FakeApi(default_search=[tidal_track("555", title="Fake Song", duration_s=230)])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match" and "different length" in out.reason
+
+
+async def test_resolver_refuses_ambiguous_candidates() -> None:
+    track = make_track(
+        isrc=None,
+        title="Electric Feel",
+        artists=["MGMT"],
+        album="Oracular Spectacular",
+        duration_ms=228_000,
+    )
+    api = FakeApi(
+        default_search=[
+            tidal_track(
+                "601",
+                title="Electric Feels",
+                artists=("MGMT",),
+                album="Oracular Spectacular",
+                duration_s=228,
+                isrc="I1",
+            ),
+            tidal_track(
+                "602",
+                title="Electric Eels",
+                artists=("MGMT",),
+                album="Oracular Spectacular",
+                duration_s=228,
+                isrc="I2",
+            ),
+        ]
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match" and "two close candidates" in out.reason
+
+
+async def test_resolver_not_found_when_no_candidates() -> None:
+    track = make_track(isrc=None, title="Nothing Here", artists=["Nobody"])
+    out = await TidalResolver(FakeApi()).resolve(track)
+    assert out.status == "not_found"
+    assert "No Tidal search results" in out.reason
+
+
+async def test_resolver_refuses_tracks_already_in_library() -> None:
+    called = False
+
+    async def has(_track: object) -> bool:
+        nonlocal called
+        called = True
+        return True
+
+    track = make_track(isrc=None)
+    api = FakeApi(default_search=[tidal_track("700", title="Fake Song", duration_s=0)])
+    out = await TidalResolver(
+        api,
+        MatcherConfig(fuzzy_min_score=90.0),
+        library_has=has,  # type: ignore[arg-type]
+    ).resolve(track)
+    assert out.status == "already_in_library" and called
+    assert api.calls == []
+
+
+# -- fetcher (fake tiddl script) ----------------------------------------------------
+
+
+FETCHER_PRELUDE = """dir=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then dir="$a"; fi
+  prev="$a"
+done
+mkdir -p "$dir"
+"""
+
+
+def make_fetcher(
+    tmp_path: Path,
+    script_body: str,
+    *,
+    proxy: str | None = None,
+) -> tuple[TidalFetcher, Path]:
+    tiddl_dir = tmp_path / "tiddl"
+    write_auth(tiddl_dir)
+    script = write_script(tmp_path / "fake-tiddl", FETCHER_PRELUDE + script_body)
+    settings = make_settings(
+        tmp_path,
+        tiddl_path=tiddl_dir,
+        tiddl_bin=script,
+        download_proxy=proxy,
+    )
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: httpx.Response(404)))
+    return TidalFetcher(settings, http=http), script
+
+
+async def test_fetcher_happy_path_tags_verify_and_progress(tmp_path: Path) -> None:
+    source = make_tagged_flac(tmp_path / "src.flac", isrc="TIDALISRC")
+    args_file = tmp_path / "args.txt"
+    env_file = tmp_path / "env.txt"
+    fetcher, _ = make_fetcher(
+        tmp_path,
+        f"printf '%s\\n' \"$@\" > '{args_file}'\n"
+        f"env | grep -E '^(TIDDL_PATH|HTTPS_PROXY)=' | sort > '{env_file}'\n"
+        f"cp '{source}' \"$dir/Fake Artist - Fake Song.flac\"\n"
+        "sleep 0.8\n",
+        proxy="http://10.0.0.5:8888",
+    )
+    track = make_track(duration_ms=100)
+    match = TidalMatch("49841214", "isrc", 100.0, tidal_track("49841214"))
+    progress: list[tuple[int, int | None, int | None]] = []
+
+    async def on_progress(done: int, total: int | None, bitrate: int | None) -> None:
+        progress.append((done, total, bitrate))
+
+    result = await fetcher.download(track, match, "high", tmp_path / "stage", on_progress)
+    assert result.status == "done" and result.path is not None
+    assert result.path.exists()
+    tags = read_tags(result.path)
+    assert tags is not None
+    assert tags.title == "Fake Song" and tags.artist == "Fake Artist"
+    assert tags.isrc == "SPOTIFYISRC"  # Spotify ISRC wins for library dedup
+    assert result.got_isrc == "SPOTIFYISRC" and result.expected_isrc == "SPOTIFYISRC/TIDALISRC"
+    assert result.sample_rate == 8000 and result.bits == 16
+    assert any(done > 0 for done, _total, _bitrate in progress)
+    assert progress[-1][1] == 1_411_200 * 100 // 8000
+    args = args_file.read_text().splitlines()
+    assert args[args.index("-q") + 1] == "high"
+    assert args[args.index("url") + 1] == "https://tidal.com/track/49841214"
+    assert "{item.artist} - {item.title}" in args
+    env = env_file.read_text()
+    assert f"TIDDL_PATH={tmp_path / 'tiddl'}" in env
+    assert "HTTPS_PROXY=http://10.0.0.5:8888" in env
+    await fetcher.close()
+
+
+async def test_fetcher_accepts_matching_tidal_isrc_when_spotify_has_none(tmp_path: Path) -> None:
+    source = make_tagged_flac(tmp_path / "src.flac", isrc="TIDALISRC")
+    fetcher, _ = make_fetcher(tmp_path, f"cp '{source}' \"$dir/Fake Song.flac\"\n")
+    track = make_track(isrc=None, duration_ms=100)
+    match = TidalMatch("49841214", "exact", 100.0, tidal_track("49841214"))
+    result = await fetcher.download(track, match, "high", tmp_path / "stage")
+    assert result.status == "done" and result.path is not None
+    tags = read_tags(result.path)
+    assert tags is not None and tags.isrc == "TIDALISRC"
+    await fetcher.close()
+
+
+async def test_fetcher_aac_output_marked_no_flac_and_deleted(tmp_path: Path) -> None:
+    source = make_tagged_flac(tmp_path / "src.flac")
+    fetcher, _ = make_fetcher(tmp_path, f"cp '{source}' \"$dir/Fake Song.m4a\"\n")
+    track = make_track(duration_ms=100)
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1"))
+    result = await fetcher.download(track, match, "high", tmp_path / "stage")
+    assert result.status == "no_flac"
+    assert "AAC" in result.reason
+    assert list((tmp_path / "stage").rglob("*.m4a")) == []
+    assert not (tmp_path / "stage" / "Fake Song.m4a").exists()
+    await fetcher.close()
+
+
+@pytest.mark.parametrize(
+    ("tag_title", "tag_isrc", "expected_reason"),
+    [
+        ("Wrong Song", "TIDALISRC", "title mismatch"),
+        ("Fake Song", "COMPLETELYOTHER", "ISRC mismatch"),
+    ],
+)
+async def test_fetcher_rejects_wrong_flac_and_removes_it(
+    tmp_path: Path, tag_title: str, tag_isrc: str, expected_reason: str
+) -> None:
+    source = make_tagged_flac(tmp_path / "src.flac", title=tag_title, isrc=tag_isrc)
+    fetcher, _ = make_fetcher(tmp_path, f"cp '{source}' \"$dir/Fake Artist - Fake Song.flac\"\n")
+    track = make_track(duration_ms=100)
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1"))
+    result = await fetcher.download(track, match, "high", tmp_path / "stage")
+    assert result.status == "no_match"
+    assert expected_reason in result.reason
+    assert "ISRC" in result.reason  # expected vs got ISRCs logged even on a refusal
+    assert not any((tmp_path / "stage").rglob("*.flac"))
+    await fetcher.close()
+
+
+async def test_fetcher_rejects_duration_mismatch(tmp_path: Path) -> None:
+    source = make_tagged_flac(tmp_path / "src.flac")
+    fetcher, _ = make_fetcher(tmp_path, f"cp '{source}' \"$dir/Fake Artist - Fake Song.flac\"\n")
+    track = make_track(duration_ms=30_000)  # fixture is 0.1 s
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1"))
+    result = await fetcher.download(track, match, "high", tmp_path / "stage")
+    assert result.status == "no_match"
+    assert "duration mismatch" in result.reason
+    assert not any((tmp_path / "stage").rglob("*.flac"))
+    await fetcher.close()
+
+
+async def test_fetcher_classifies_rate_limit_and_cant_stream(tmp_path: Path) -> None:
+    fetcher, _ = make_fetcher(tmp_path, "echo 'API Error: Too many requests, 429/0' >&2\nexit 1\n")
+    track = make_track(duration_ms=100)
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1"))
+    result = await fetcher.download(track, match, "high", tmp_path / "stage1")
+    assert result.status == "rate_limited"
+    await fetcher.close()
+
+    fetcher2, _ = make_fetcher(tmp_path, 'echo "Can\'t stream Fake Song (1)"\n')
+    result2 = await fetcher2.download(track, match, "high", tmp_path / "stage2")
+    assert result2.status == "not_found"
+    await fetcher2.close()
+
+
+async def test_fetcher_cover_failure_is_best_effort(tmp_path: Path) -> None:
+    source = make_tagged_flac(tmp_path / "src.flac")
+    fetcher, _ = make_fetcher(tmp_path, f"cp '{source}' \"$dir/Fake Song.flac\"\n")
+    track = make_track(duration_ms=100)
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1", cover_id="a1-b2-c3"))
+    result = await fetcher.download(track, match, "high", tmp_path / "stage")
+    assert result.status == "done" and result.path is not None
+    assert FLAC(result.path).pictures == []
+    await fetcher.close()
+
+
+async def test_fetcher_embeds_cover_when_available(tmp_path: Path) -> None:
+    source = make_tagged_flac(tmp_path / "src.flac")
+    tiddl_dir = tmp_path / "tiddl"
+    write_auth(tiddl_dir)
+    script = write_script(
+        tmp_path / "fake-tiddl",
+        FETCHER_PRELUDE + f"cp '{source}' \"$dir/Fake Song.flac\"\n",
+    )
+    settings = make_settings(tmp_path, tiddl_path=tiddl_dir, tiddl_bin=script)
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=b"\xff\xd8jpeg"))
+    )
+    fetcher = TidalFetcher(settings, http=http)
+    track = make_track(duration_ms=100)
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1", cover_id="a1-b2-c3"))
+    result = await fetcher.download(track, match, "high", tmp_path / "stage")
+    assert result.status == "done" and result.path is not None
+    assert len(FLAC(result.path).pictures) == 1
+    await fetcher.close()

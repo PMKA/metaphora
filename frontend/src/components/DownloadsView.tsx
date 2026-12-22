@@ -8,6 +8,9 @@ const LABEL: Record<DownloadJob["status"], string> = {
   done: "Done",
   failed: "Failed",
   no_flac: "No FLAC",
+  not_found: "Not on Tidal",
+  no_match: "No confident match",
+  skipped: "Already in library",
 };
 
 const CLASS: Record<DownloadJob["status"], string> = {
@@ -16,7 +19,34 @@ const CLASS: Record<DownloadJob["status"], string> = {
   done: "status-ok",
   failed: "status-failed",
   no_flac: "status-partial",
+  not_found: "status-partial",
+  no_match: "status-partial",
+  skipped: "dim",
 };
+
+function sourceLabel(source: string): string {
+  return source === "tidal" ? "Tidal" : "Spotify";
+}
+
+function MatchInfo({ job }: { job: DownloadJob }) {
+  if (!job.provider_id) return null;
+  const detail = [
+    `${sourceLabel(job.source)} track ${job.provider_id}`,
+    job.matched_by ? `matched by ${job.matched_by}` : null,
+    job.match_score != null ? `score ${job.match_score.toFixed(1)}` : null,
+    job.matched_label,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <div className="t-sub" title={detail}>
+      {sourceLabel(job.source)} track {job.provider_id}
+      {job.matched_by ? ` · ${job.matched_by}` : ""}
+      {job.match_score != null ? ` · ${job.match_score.toFixed(1)}` : ""}
+      {job.matched_label ? ` · ${job.matched_label}` : ""}
+    </div>
+  );
+}
 
 function mb(bytes: number): string {
   if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
@@ -93,11 +123,20 @@ function Progress({ job }: { job: DownloadJob }) {
   }
   return (
     <div
-      className={`ellip ${job.status === "failed" ? "status-failed" : "status-partial"}`}
+      className={`ellip ${
+        job.status === "failed" ? "status-failed" : job.status === "skipped" ? "dim" : "status-partial"
+      }`}
       style={{ maxWidth: 360 }}
       title={job.error}
     >
-      {job.error || (job.status === "no_flac" ? "No FLAC on Spotify" : "Download failed")}
+      {job.error ||
+        (job.status === "no_flac"
+          ? `No FLAC on ${sourceLabel(job.source)}`
+          : job.status === "not_found"
+            ? `Not on ${sourceLabel(job.source)}`
+            : job.status === "no_match"
+              ? "No confident match"
+              : "Download failed")}
     </div>
   );
 }
@@ -105,14 +144,20 @@ function Progress({ job }: { job: DownloadJob }) {
 export function DownloadsView() {
   const jobs = useAsync(api.downloads, [], 2000);
   const dlSettings = useAsync(api.downloadSettings, [], 10000);
-  const pausedUntil = dlSettings.data?.paused_until ?? null;
+  const tidalPaused = dlSettings.data?.tidal?.paused_until ?? null;
+  const spotifyPaused = dlSettings.data?.spotify?.paused_until ?? null;
   const list = jobs.data ?? [];
   const active = list.filter((j) => j.status === "queued" || j.status === "running").length;
 
   const retry = async (job: DownloadJob) => {
-    await api.downloadQueue({ track_ids: [job.id] });
+    await api.downloadQueue({ track_ids: [job.id], retry: true });
     await jobs.reload();
   };
+  const retryable = (job: DownloadJob) =>
+    job.status === "failed" ||
+    job.status === "not_found" ||
+    job.status === "no_match" ||
+    job.status === "no_flac";
 
   return (
     <div className="body single">
@@ -120,8 +165,8 @@ export function DownloadsView() {
         <div className="page">
           <h1 className="page-title">Downloads</h1>
           <p className="page-sub">
-            Tracks fetched from Spotify land in the import inbox, get tagged, then file into your
-            library and slot into their playlists on the next sync.
+            Tracks fetched from Tidal (FLAC) or Spotify land in the import inbox, get tagged, then
+            file into your library and slot into their playlists on the next sync.
             {active > 0 && (
               <>
                 {" "}
@@ -131,10 +176,18 @@ export function DownloadsView() {
               </>
             )}
           </p>
-          {pausedUntil && (
+          {tidalPaused && (
             <p className="status-partial">
-              Spotify is throttling downloads. The queue is paused and resumes about{" "}
-              {new Date(pausedUntil).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}; nothing is lost.
+              Tidal is rate limiting downloads. Tidal jobs are paused and resume about{" "}
+              {new Date(tidalPaused).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })};
+              Spotify jobs (when enabled) keep running.
+            </p>
+          )}
+          {spotifyPaused && (
+            <p className="status-partial">
+              Spotify is throttling downloads. Spotify jobs are paused and resume about{" "}
+              {new Date(spotifyPaused).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })};
+              nothing is lost.
             </p>
           )}
           {jobs.error && !jobs.data && <p className="status-failed">{jobs.error}</p>}
@@ -149,16 +202,18 @@ export function DownloadsView() {
             </thead>
             <tbody>
               {list.map((j) => (
-                <tr key={j.id}>
+                <tr key={`${j.id}-${j.source}`}>
                   <td className="first">
                     <div className="t-title">{j.title}</div>
                     <div className="t-sub">
-                      {j.artists.join(", ")} · <span className="tag">{j.quality}</span>
+                      {j.artists.join(", ")} · <span className="tag">{sourceLabel(j.source)}</span>{" "}
+                      <span className="tag">{j.quality}</span>
                     </div>
+                    <MatchInfo job={j} />
                   </td>
                   <td className={CLASS[j.status]}>
                     {LABEL[j.status]}{" "}
-                    {j.status === "failed" && (
+                    {retryable(j) && (
                       <button type="button" className="linkish" onClick={() => void retry(j)}>
                         retry
                       </button>

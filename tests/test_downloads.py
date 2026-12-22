@@ -38,7 +38,7 @@ def make_settings(tmp_path: Path) -> Settings:
 async def wait_for(db: Database, source_id: str, status: str, timeout: float = 10.0) -> Download:  # noqa: ASYNC109
     async def poll() -> Download:
         async with db.session() as s:
-            row = await s.get(Download, source_id)
+            row = await s.get(Download, (source_id, "spotify"))
             assert row is not None
             if row.status != status:
                 raise RuntimeError(f"status {row.status}")
@@ -99,7 +99,7 @@ async def test_quality_selector_restricts_and_persists(db: Database, tmp_path: P
         s.add(Track(source_id="t1", title="Fake Song", artists=["Fake Artist"], url="u"))
     await dl.enqueue(["t1"])
     async with db.session() as s:
-        row = await s.get(Download, "t1")
+        row = await s.get(Download, ("t1", "spotify"))
     assert row is not None and row.quality == "ogg320"
 
 
@@ -218,7 +218,7 @@ async def test_progress_tracks_part_size_bitrate_and_estimate(db: Database, tmp_
 
     async def running() -> Download:
         async with db.session() as s:
-            row = await s.get(Download, "t1")
+            row = await s.get(Download, ("t1", "spotify"))
             assert row is not None
             return row
 

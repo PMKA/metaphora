@@ -133,6 +133,38 @@ class Settings(BaseSettings):
         description="Proxy for downloads, e.g. http://192.168.1.50:8888 (PIA VPN LXC).",
     )
 
+    # Download providers
+    download_sources: str = Field(
+        default="tidal,spotify",
+        description="Provider order for resolving/downloading missing tracks.",
+    )
+    spotify_download_enabled: bool = Field(
+        default=True, description="Allow Spotify as a download source."
+    )
+    tidal_enabled: bool = Field(
+        default=True, description="Allow Tidal as a download source (needs a tiddl session)."
+    )
+    tidal_quality: Literal["high", "max"] = Field(
+        default="high",
+        description="Tidal quality: high = FLAC 16/44.1, max = up to 24/192 when offered.",
+    )
+    tiddl_path: Path | None = Field(
+        default=None,
+        description="tiddl config dir (auth.json, config.toml); defaults to $TIDDL_PATH.",
+    )
+    tiddl_bin: Path | None = Field(
+        default=None, description="tiddl binary; defaults to tiddl on PATH."
+    )
+    tidal_country: str | None = Field(
+        default=None, description="Tidal country code; defaults to the session's country."
+    )
+    tidal_hourly_cap: int = Field(
+        default=100, ge=0, description="Soft cap on Tidal download attempts per hour."
+    )
+    tidal_gap_seconds: float = Field(
+        default=5.0, ge=0, le=300, description="Minimum gap between Tidal download jobs."
+    )
+
     # Missing tracks
     store_links: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_STORE_LINKS))
 
@@ -187,3 +219,20 @@ class Settings(BaseSettings):
     @property
     def lidarr_enabled(self) -> bool:
         return bool(self.lidarr_url and self.lidarr_api_key and self.lidarr_root_folder)
+
+    @property
+    def download_source_order(self) -> list[str]:
+        """Known provider names from ``download_sources``, in order, without duplicates."""
+        order: list[str] = []
+        for raw in self.download_sources.replace(" ", "").split(","):
+            name = raw.strip().lower()
+            if name in ("tidal", "spotify") and name not in order:
+                order.append(name)
+        return order
+
+    @property
+    def tiddl_dir(self) -> Path:
+        if self.tiddl_path is not None:
+            return self.tiddl_path
+        env = os.environ.get("TIDDL_PATH")
+        return Path(env) if env else self.data_dir / "tiddl"

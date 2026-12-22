@@ -14,6 +14,7 @@ from metaphora import __version__
 from metaphora.acquire.download import Downloader
 from metaphora.acquire.lidarr import LidarrError
 from metaphora.acquire.links import store_links
+from metaphora.acquire.tidal import TidalError, TidalStatus
 from metaphora.api import schemas as S
 from metaphora.api.session import (
     clear_session_cookie,
@@ -497,6 +498,7 @@ async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
     return [
         S.DownloadOut(
             id=r.source_id,
+            source=r.source,
             title=r.title,
             artists=list(r.artists or []),
             quality=r.quality,
@@ -508,11 +510,98 @@ async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
             bitrate=r.bitrate,
             started_at=r.started_at,
             dest_path=dest_by_name.get(r.file_name) if r.file_name else None,
+            provider_id=r.provider_id,
+            matched_by=r.matched_by,
+            match_score=r.match_score,
+            matched_label=r.matched_label,
             created_at=r.created_at,
             updated_at=r.updated_at,
         )
         for r in rows
     ]
+
+
+@router.post("/downloads/preview", response_model=list[S.DownloadPreviewOut])
+async def preview_downloads(body: S.DownloadPreviewIn, svc: Svc) -> list[S.DownloadPreviewOut]:
+    """Resolve tracks on Tidal without downloading or queuing anything."""
+    if svc.tidal is None:
+        raise HTTPException(400, "Tidal is not configured")
+    if not body.track_ids:
+        raise HTTPException(400, "Give at least one track id")
+    async with svc.db.session() as s:
+        rows = (
+            (await s.execute(select(Track).where(Track.source_id.in_(body.track_ids))))
+            .scalars()
+            .all()
+        )
+        tracks = {t.source_id: t for t in rows}
+        jobs = (
+            await s.scalars(select(Download).where(Download.source_id.in_(body.track_ids)))
+        ).all()
+    by_track: dict[str, list[Download]] = {}
+    for job in jobs:
+        by_track.setdefault(job.source_id, []).append(job)
+    out: list[S.DownloadPreviewOut] = []
+    for track_id in body.track_ids:
+        t = tracks.get(track_id)
+        if t is None:
+            continue
+        base = S.DownloadPreviewOut(
+            id=t.source_id,
+            title=t.title,
+            artists=list(t.artists or []),
+            album=t.album or "",
+            duration_ms=t.duration_ms,
+            isrc=t.isrc,
+            decision="error",
+            reason="",
+        )
+        existing = by_track.get(track_id, [])
+        active = [j for j in existing if j.status in ("queued", "running", "done")]
+        if t.target_id is not None:
+            out.append(base.model_copy(update={"decision": "already_in_library"}))
+            continue
+        if active:
+            j = active[0]
+            out.append(
+                base.model_copy(
+                    update={
+                        "decision": "duplicate_job",
+                        "reason": f"Already {j.status} via {j.source}",
+                    }
+                )
+            )
+            continue
+        try:
+            outcome = await svc.tidal.resolve(t)
+        except TidalError as exc:
+            out.append(base.model_copy(update={"decision": "error", "reason": str(exc)}))
+            continue
+        if outcome.status == "matched" and outcome.match is not None:
+            match = outcome.match
+            out.append(
+                base.model_copy(
+                    update={
+                        "decision": "match",
+                        "tidal": S.TidalMatchOut(
+                            provider_id=match.provider_id,
+                            title=match.track.title,
+                            artist=match.track.artist,
+                            album=match.track.album,
+                            duration_s=match.track.duration_s,
+                            isrc=match.track.isrc,
+                            method=match.method,
+                            score=match.score,
+                            label=match.label,
+                        ),
+                    }
+                )
+            )
+        else:
+            out.append(
+                base.model_copy(update={"decision": outcome.status, "reason": outcome.reason})
+            )
+    return out
 
 
 @router.post("/downloads", status_code=202)
@@ -551,7 +640,7 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
             )
     if not ids:
         return {"queued": 0}
-    return {"queued": await dl.enqueue(ids, quality=body.quality)}
+    return {"queued": await dl.enqueue(ids, quality=body.quality, retry=body.retry)}
 
 
 @router.get("/downloads/settings", response_model=S.DownloadSettingsOut)
@@ -559,16 +648,57 @@ async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
     from metaphora.acquire.download import QUALITIES
 
     dl = svc.downloader
+    s = svc.settings
+    tidal_status: TidalStatus
+    if svc.tidal is not None:
+        tidal_status = await svc.tidal.status()
+    else:
+        tidal_status = TidalStatus(
+            "missing_binary", False, False, False, False, detail="Tidal is not configured"
+        )
+    sources = await dl.source_order() if dl else s.download_source_order
+    tidal_enabled = await dl.tidal_enabled() if dl else s.tidal_enabled
+    spotify_enabled = await dl.spotify_enabled() if dl else s.spotify_download_enabled
+    tidal_quality = await dl.tidal_quality() if dl else s.tidal_quality
+    tidal_paused = await dl.paused_until("tidal") if dl else None
+    spotify_paused = await dl.paused_until("spotify") if dl else None
+    legacy_paused = max((p for p in (tidal_paused, spotify_paused) if p is not None), default=None)
+    spotify_healthy = dl.healthy() if dl else False
+    tidal_healthy = tidal_status.healthy and tidal_paused is None
     return S.DownloadSettingsOut(
-        quality=await dl.current_quality() if dl else svc.settings.download_quality,
-        auto=await dl.auto_enabled() if dl else svc.settings.download_auto,
-        enabled=svc.settings.download_enabled,
-        healthy=dl.healthy() if dl else False,
+        quality=await dl.current_quality() if dl else s.download_quality,
+        auto=await dl.auto_enabled() if dl else s.download_auto,
+        enabled=s.download_enabled,
+        healthy=spotify_healthy,
         qualities=list(QUALITIES),
-        workers=await dl.current_workers() if dl else svc.settings.download_workers,
-        max_auto=await dl.current_auto_limit() if dl else svc.settings.download_auto_limit,
-        gap_seconds=svc.settings.download_gap_seconds,
-        paused_until=await dl.paused_until() if dl else None,
+        workers=await dl.current_workers() if dl else s.download_workers,
+        max_auto=await dl.current_auto_limit() if dl else s.download_auto_limit,
+        gap_seconds=s.download_gap_seconds,
+        paused_until=legacy_paused,
+        sources=sources,
+        spotify_enabled=spotify_enabled,
+        tidal_enabled=tidal_enabled,
+        tidal_quality=tidal_quality,
+        tidal_hourly_cap=s.tidal_hourly_cap,
+        tidal=S.TidalStatusOut(
+            enabled=tidal_enabled,
+            healthy=tidal_healthy,
+            paused_until=tidal_paused,
+            configured=tidal_status.configured,
+            signed_in=tidal_status.signed_in,
+            expired=tidal_status.expired,
+            binary=tidal_status.binary,
+            status=tidal_status.status,
+            detail=tidal_status.detail,
+            account=tidal_status.account,
+            country=tidal_status.country,
+            quality=tidal_quality,
+        ),
+        spotify=S.SpotifyStatusOut(
+            enabled=spotify_enabled,
+            healthy=spotify_healthy and spotify_paused is None,
+            paused_until=spotify_paused,
+        ),
     )
 
 
@@ -583,7 +713,32 @@ async def put_download_settings(body: S.DownloadSettingsIn, svc: Svc) -> S.Downl
         await dl.set_workers(body.workers)
     if body.max_auto is not None:
         await dl.set_auto_limit(body.max_auto)
+    if body.sources is not None:
+        try:
+            await dl.set_source_order(list(body.sources))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if body.spotify_enabled is not None:
+        await dl.set_spotify_enabled(body.spotify_enabled)
+    if body.tidal_enabled is not None:
+        await dl.set_tidal_enabled(body.tidal_enabled)
+    if body.tidal_quality is not None:
+        await dl.set_tidal_quality(body.tidal_quality)
     return await download_settings(svc)
+
+
+@router.post("/downloads/tidal/test", response_model=S.TidalTestOut)
+async def test_tidal_connection(svc: Svc) -> S.TidalTestOut:
+    if svc.tidal is None:
+        raise HTTPException(400, "Tidal is not configured")
+    ok, status, detail = await svc.tidal.test_connection()
+    return S.TidalTestOut(
+        ok=ok,
+        status=status.status,
+        detail=detail,
+        account=status.account,
+        country=status.country,
+    )
 
 
 # -- Browser auth: setup, login, TOTP ------------------------------------------
@@ -805,8 +960,9 @@ async def account_recovery_codes(
 # -- UI-managed settings -------------------------------------------------------
 
 
-def _settings_out(svc: Services) -> S.SettingsOut:
+async def _settings_out(svc: Services) -> S.SettingsOut:
     s = svc.settings
+    tidal_status = await svc.tidal.status() if svc.tidal is not None else None
     return S.SettingsOut(
         spotify_client_id=s.spotify_client_id,
         navidrome_url=s.navidrome_url,
@@ -817,12 +973,16 @@ def _settings_out(svc: Services) -> S.SettingsOut:
         import_multidisc=s.import_multidisc,
         import_subdir=s.import_subdir,
         import_nd_dedup=s.import_nd_dedup,
+        tidal_status=tidal_status.status if tidal_status else "missing_binary",
+        tidal_signed_in=bool(tidal_status and tidal_status.signed_in),
+        tidal_account=tidal_status.account if tidal_status else None,
+        tidal_country=tidal_status.country if tidal_status else None,
     )
 
 
 @router.get("/settings", response_model=S.SettingsOut)
 async def get_settings(svc: Svc) -> S.SettingsOut:
-    return _settings_out(svc)
+    return await _settings_out(svc)
 
 
 @router.put("/settings", response_model=S.SettingsOut)
@@ -841,7 +1001,7 @@ async def put_settings(body: S.SettingsIn, svc: Svc) -> S.SettingsOut:
             raise HTTPException(400, "Layout cannot be empty")
         await svc.settings_store.set(key, value)
     await svc.reload_settings()
-    return _settings_out(svc)
+    return await _settings_out(svc)
 
 
 @router.post("/settings/import-preview", response_model=S.ImportPreviewOut)

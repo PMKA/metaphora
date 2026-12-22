@@ -15,6 +15,7 @@ from metaphora.acquire.download import Downloader
 from metaphora.acquire.inbox import InboxImporter
 from metaphora.acquire.lidarr import LidarrClient
 from metaphora.acquire.tags import FileTags
+from metaphora.acquire.tidal import TidalFetcher
 from metaphora.config import Settings
 from metaphora.core.auth import AuthService
 from metaphora.core.http import new_client
@@ -24,7 +25,7 @@ from metaphora.core.schedule import Scheduler
 from metaphora.core.settings_store import SettingsStore, env_defaults
 from metaphora.core.sync import AlreadyRunning, SyncEngine
 from metaphora.db.engine import Database, DbKeyValueStore, migrate
-from metaphora.db.tables import Playlist, PlaylistTrack, Run, utcnow
+from metaphora.db.tables import Playlist, PlaylistTrack, Run, Track, utcnow
 from metaphora.security import SecretBox, resolve_secret_key
 
 log = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ class Services:
         self.engine: SyncEngine | None = None
         self.importer: InboxImporter | None = None
         self.downloader: Downloader | None = None
+        self.tidal: TidalFetcher | None = None
         self.lidarr: LidarrClient | None = None
         self.scheduler: Scheduler | None = None
         self._tasks: list[asyncio.Task[None]] = []
@@ -79,8 +81,10 @@ class Services:
             # Files filed while the app was down or rate-limited should show as in-library
             # without asking Spotify for anything.
             self._tasks.append(asyncio.create_task(self._startup_rematch(), name="startup-rematch"))
+        self.tidal = TidalFetcher(s)
         if s.import_enabled:
             assert s.inbox_dir and s.library_dir
+            dedup = self._navidrome_dedup()
             self.importer = InboxImporter(
                 self.db,
                 s.inbox_dir,
@@ -91,7 +95,7 @@ class Services:
                 after_import=self._after_import,
                 layout=s.import_layout,
                 multidisc=s.import_multidisc,
-                dedup=self._navidrome_dedup(),
+                dedup=dedup,
             )
             self._tasks.append(asyncio.create_task(self.importer.run(), name="inbox"))
         if s.lidarr_enabled:
@@ -105,7 +109,10 @@ class Services:
                 s.lidarr_metadata_profile_id,
             )
         if s.download_enabled and s.inbox_dir is not None:
-            self.downloader = Downloader(self.db, s)
+            library_has = self._build_library_check()
+            self.downloader = Downloader(self.db, s, tidal=self.tidal, library_has=library_has)
+            if library_has is not None:
+                self.tidal.resolver.library_has = library_has
             await self.downloader.start()
 
     async def _fail_interrupted_runs(self) -> None:
@@ -150,12 +157,19 @@ class Services:
             self.importer.layout = s.import_layout
             self.importer.multidisc = s.import_multidisc
             self.importer.subdir = s.import_subdir
+        if self.downloader is not None:
+            library_has = self._build_library_check()
+            self.downloader.library_has = library_has
+            if self.tidal is not None:
+                self.tidal.resolver.library_has = library_has
 
     async def stop(self) -> None:
         if self.importer:
             self.importer.stop()
         if self.downloader:
             await self.downloader.stop()
+        if self.tidal:
+            await self.tidal.close()
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
@@ -183,6 +197,24 @@ class Services:
             if queued:
                 log.info("Auto-download queued %d missing track(s).", queued)
         return result
+
+    def _build_library_check(self) -> Callable[[Track], Awaitable[bool]] | None:
+        dedup = self._navidrome_dedup()
+        if dedup is None:
+            return None
+
+        async def check(track: Track) -> bool:
+            artists = [str(a) for a in (track.artists or []) if a]
+            tags = FileTags(
+                title=track.title,
+                artist=", ".join(artists),
+                album_artist=track.album_artist or (artists[0] if artists else ""),
+                album=track.album or "",
+                isrc=track.isrc,
+            )
+            return await dedup(tags)
+
+        return check
 
     def _navidrome_dedup(self) -> Callable[[FileTags], Awaitable[bool]] | None:
         """Check the Navidrome library before filing: ISRC first, then title+artist+album."""

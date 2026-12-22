@@ -167,7 +167,13 @@ function PlaylistDetail({
     void refreshJobs();
   }, [p.id]);
 
-  const jobById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const jobById = useMemo(() => {
+    const map = new Map<string, DownloadJob>();
+    for (const j of [...jobs].sort((a, b) => (a.updated_at < b.updated_at ? -1 : 1))) {
+      map.set(j.id, j);
+    }
+    return map;
+  }, [jobs]);
   const missingTracks = useMemo(
     () => (tracks.data ?? []).filter((t) => !t.target_id && !t.ignored),
     [tracks.data],
@@ -176,6 +182,7 @@ function PlaylistDetail({
     let active = 0;
     let done = 0;
     let noFlac = 0;
+    let refused = 0;
     let failed = 0;
     let none = 0;
     for (const t of missingTracks) {
@@ -183,10 +190,11 @@ function PlaylistDetail({
       if (st === "queued" || st === "running") active += 1;
       else if (st === "done") done += 1;
       else if (st === "no_flac") noFlac += 1;
+      else if (st === "not_found" || st === "no_match") refused += 1;
       else if (st === "failed") failed += 1;
       else none += 1;
     }
-    return { active, done, noFlac, failed, none };
+    return { active, done, noFlac, refused, failed, none };
   }, [missingTracks, jobById]);
 
   useEffect(() => {
@@ -257,7 +265,9 @@ function PlaylistDetail({
             >
               Sync this playlist
             </button>
-            {dl?.enabled && dl.healthy && missingTracks.length > 0 && (
+            {dl?.enabled &&
+              (dl.tidal?.healthy || dl.spotify?.healthy) &&
+              missingTracks.length > 0 && (
               <button
                 className="btn primary"
                 disabled={queueing || counts.active > 0 || !p.enabled || !p.present}
@@ -274,7 +284,8 @@ function PlaylistDetail({
                       // still re-match the playlist so tracks that were filed show up.
                       const bits = [
                         counts.done > 0 && `${counts.done} already downloaded`,
-                        counts.noFlac > 0 && `${counts.noFlac} have no FLAC on Spotify`,
+                        counts.noFlac > 0 && `${counts.noFlac} have no FLAC at the provider`,
+                        counts.refused > 0 && `${counts.refused} had no confident match`,
                         counts.failed > 0 && `${counts.failed} failed earlier (use retry on the Downloads tab)`,
                       ].filter(Boolean);
                       setNote(`Nothing new to download${bits.length ? ` — ${bits.join(", ")}` : ""}. Re-matching this playlist…`);
@@ -291,7 +302,7 @@ function PlaylistDetail({
                 {queueing
                   ? "Queueing…"
                   : counts.active > 0
-                    ? `Downloading ${counts.done + counts.noFlac + counts.failed} / ${missingTracks.length}…`
+                    ? `Downloading ${counts.done + counts.noFlac + counts.refused + counts.failed} / ${missingTracks.length}…`
                     : "Download missing & sync"}
               </button>
             )}

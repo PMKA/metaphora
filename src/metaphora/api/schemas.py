@@ -114,11 +114,13 @@ class SyncRequest(BaseModel):
 class DownloadRequest(BaseModel):
     track_ids: list[str] | None = None
     playlist_ids: list[str] | None = None
-    quality: Literal["best", "flac", "ogg320", "ogg160", "aac"] | None = None
+    quality: Literal["best", "flac", "ogg320", "ogg160", "aac", "high", "max"] | None = None
+    retry: bool = False
 
 
 class DownloadOut(BaseModel):
     id: str
+    source: str = "spotify"
     title: str
     artists: list[str]
     quality: str
@@ -130,8 +132,33 @@ class DownloadOut(BaseModel):
     bitrate: int | None = None
     started_at: datetime | None = None
     dest_path: str | None = None
+    provider_id: str | None = None
+    matched_by: str | None = None
+    match_score: float | None = None
+    matched_label: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class TidalStatusOut(BaseModel):
+    enabled: bool
+    healthy: bool
+    paused_until: datetime | None = None
+    configured: bool = False
+    signed_in: bool = False
+    expired: bool = False
+    binary: bool = False
+    status: str = "missing_binary"
+    detail: str = ""
+    account: str | None = None
+    country: str | None = None
+    quality: str = "high"
+
+
+class SpotifyStatusOut(BaseModel):
+    enabled: bool
+    healthy: bool
+    paused_until: datetime | None = None
 
 
 class DownloadSettingsOut(BaseModel):
@@ -144,6 +171,13 @@ class DownloadSettingsOut(BaseModel):
     max_auto: int
     gap_seconds: float
     paused_until: datetime | None = None
+    sources: list[str] = []
+    spotify_enabled: bool = True
+    tidal_enabled: bool = True
+    tidal_quality: str = "high"
+    tidal_hourly_cap: int = 100
+    tidal: TidalStatusOut
+    spotify: SpotifyStatusOut
 
 
 class DownloadSettingsIn(BaseModel):
@@ -151,6 +185,46 @@ class DownloadSettingsIn(BaseModel):
     auto: bool | None = None
     workers: int | None = Field(default=None, ge=1, le=3)
     max_auto: int | None = Field(default=None, ge=0)
+    sources: list[Literal["tidal", "spotify"]] | None = None
+    spotify_enabled: bool | None = None
+    tidal_enabled: bool | None = None
+    tidal_quality: Literal["high", "max"] | None = None
+
+
+class TidalMatchOut(BaseModel):
+    provider_id: str
+    title: str
+    artist: str
+    album: str = ""
+    duration_s: int | None = None
+    isrc: str | None = None
+    method: str
+    score: float
+    label: str
+
+
+class DownloadPreviewOut(BaseModel):
+    id: str
+    title: str
+    artists: list[str]
+    album: str
+    duration_ms: int | None
+    isrc: str | None
+    decision: str
+    reason: str = ""
+    tidal: TidalMatchOut | None = None
+
+
+class DownloadPreviewIn(BaseModel):
+    track_ids: list[str]
+
+
+class TidalTestOut(BaseModel):
+    ok: bool
+    status: str
+    detail: str
+    account: str | None = None
+    country: str | None = None
 
 
 class RunOut(BaseModel):
@@ -275,6 +349,10 @@ class SettingsOut(BaseModel):
     import_multidisc: Literal["flat", "subfolder"]
     import_subdir: str
     import_nd_dedup: bool
+    tidal_status: str = "missing_binary"
+    tidal_signed_in: bool = False
+    tidal_account: str | None = None
+    tidal_country: str | None = None
 
 
 class SettingsIn(BaseModel):

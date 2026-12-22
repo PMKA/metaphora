@@ -62,9 +62,37 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   }, [rows, playlistFilter, query]);
 
   const albums = new Set(filtered.map((t) => `${t.artists[0]}\u0000${t.album}`)).size;
-  const jobById = new Map<string, DownloadJob>((jobs.data ?? []).map((j) => [j.id, j]));
+  const jobsByTrack = new Map<string, DownloadJob[]>();
+  for (const j of jobs.data ?? []) {
+    const list = jobsByTrack.get(j.id) ?? [];
+    list.push(j);
+    jobsByTrack.set(j.id, list);
+  }
+  for (const list of jobsByTrack.values()) {
+    list.sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
+  }
+  const jobById = new Map<string, DownloadJob>();
+  for (const [id, list] of jobsByTrack) {
+    const primary = list.find((j) => j.status === "queued" || j.status === "running" || j.status === "done");
+    jobById.set(id, primary ?? list[0]);
+  }
   const dlEnabled = settings.data?.enabled ?? false;
+  const dlHealthy =
+    (settings.data?.tidal?.enabled && settings.data?.tidal?.healthy) ||
+    (settings.data?.spotify?.enabled && settings.data?.spotify?.healthy);
   const hasFilter = playlistFilter !== "all" || query.trim() !== "";
+
+  const jobDetail = (job: DownloadJob): string =>
+    [
+      `${job.source === "tidal" ? "Tidal" : "Spotify"} ${job.status}`,
+      job.provider_id ? `track ${job.provider_id}` : null,
+      job.matched_by ? `matched by ${job.matched_by}` : null,
+      job.match_score != null ? `score ${job.match_score.toFixed(1)}` : null,
+      job.matched_label,
+      job.error,
+    ]
+      .filter(Boolean)
+      .join(" · ");
 
   const downloadOne = async (t: Track) => {
     await api.downloadQueue({ track_ids: [t.id] });
@@ -98,16 +126,18 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       if (queued > 0) {
         setNote(`Queued ${queued} track${queued === 1 ? "" : "s"}. Watch them on the Downloads tab.`);
       } else {
-        const tally = { done: 0, noFlac: 0, active: 0 };
+        const tally = { done: 0, noFlac: 0, refused: 0, active: 0 };
         for (const t of filtered) {
           const st = jobById.get(t.id)?.status;
           if (st === "done") tally.done += 1;
           else if (st === "no_flac") tally.noFlac += 1;
+          else if (st === "not_found" || st === "no_match") tally.refused += 1;
           else if (st === "queued" || st === "running") tally.active += 1;
         }
         const bits = [
           tally.done > 0 && `${tally.done} already downloaded`,
-          tally.noFlac > 0 && `${tally.noFlac} have no FLAC on Spotify`,
+          tally.noFlac > 0 && `${tally.noFlac} have no FLAC at the provider`,
+          tally.refused > 0 && `${tally.refused} had no confident match`,
           tally.active > 0 && `${tally.active} already in the queue`,
         ].filter(Boolean);
         setNote(`Nothing new to queue${bits.length ? ` — ${bits.join(", ")}` : ""}.`);
@@ -135,12 +165,22 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
             {dlEnabled && (
               <>
                 {" "}
-                Or download them from Spotify — <b>FLAC only</b>
-                <span className="hide-sm"> (tracks Spotify doesn't serve in FLAC are marked "no FLAC on Spotify")</span>.
+                Or download them — <b>Tidal FLAC first</b>
+                {settings.data?.spotify_enabled ? ", Spotify when enabled" : ", Spotify off"}.
+                Tracks without a confident match are left alone.
               </>
             )}
-            {dlEnabled && settings.data && !settings.data.healthy && (
-              <span className="status-failed"> · downloader unhealthy: check the spotify-lossless binary</span>
+            {dlEnabled && settings.data && !dlHealthy && (
+              <span className="status-failed">
+                {" "}
+                · no download source ready
+                {settings.data.tidal?.enabled && settings.data.tidal?.status !== "ready"
+                  ? ` (Tidal: ${settings.data.tidal.detail})`
+                  : ""}
+                {settings.data.spotify?.enabled && !settings.data.spotify?.healthy
+                  ? " (Spotify downloader unhealthy: check the spotify-lossless binary)"
+                  : ""}
+              </span>
             )}
           </p>
           {dlEnabled && (
@@ -262,63 +302,108 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                 {dlEnabled &&
                   (() => {
                     const job = jobById.get(t.id);
-                    if (job && (job.status === "queued" || job.status === "running"))
-                      return <span className="faint"> {job.status === "queued" ? "queued…" : "downloading…"}</span>;
-                    if (job?.status === "done") {
+                    const srcTag = job ? (
+                      <span className="tag" title={jobDetail(job)}>
+                        {job.source === "tidal" ? "Tidal" : "Spotify"}
+                      </span>
+                    ) : null;
+                    if (!job)
+                      return (
+                        <button type="button" className="linkish" onClick={() => downloadOne(t)}>
+                          download
+                        </button>
+                      );
+                    const matchText = job.provider_id ? (
+                      <span
+                        className="t-sub"
+                        title={jobDetail(job)}
+                        style={{ marginLeft: 4 }}
+                      >
+                        #{job.provider_id}
+                        {job.matched_by ? ` · ${job.matched_by}` : ""}
+                        {job.match_score != null ? ` · ${job.match_score.toFixed(1)}` : ""}
+                      </span>
+                    ) : null;
+                    if (job.status === "queued" || job.status === "running")
+                      return (
+                        <span className="faint">
+                          {" "}
+                          {srcTag} {job.status === "queued" ? "queued…" : "downloading…"}
+                          {matchText}
+                        </span>
+                      );
+                    if (job.status === "done") {
                       // Filed into the library already; the row stays "missing" until a re-match
                       // finds it in Navidrome, so offer to run that now.
                       return job.dest_path ? (
                         <span className="faint">
                           {" "}
-                          filed — waiting to be matched{" "}
+                          {srcTag} filed — waiting to be matched{" "}
+                          {matchText}
                           <button type="button" className="linkish" disabled={rematching} onClick={rematch}>
                             {rematching ? "matching…" : "match now"}
                           </button>
                         </span>
                       ) : (
-                        <span className="faint"> in inbox, being filed</span>
+                        <span className="faint"> {srcTag} in inbox, being filed</span>
                       );
                     }
-                    if (job?.status === "no_flac")
+                    if (job.status === "no_flac")
                       return (
-                        <span className="status-partial" title={job.error}>
+                        <span className="status-partial" title={jobDetail(job)}>
                           {" "}
-                          no FLAC on Spotify
+                          {srcTag} no FLAC on {job.source === "tidal" ? "Tidal" : "Spotify"}
                         </span>
                       );
-                    if (job?.status === "failed")
+                    if (job.status === "not_found")
                       return (
-                        <span>
+                        <span className="status-partial" title={jobDetail(job)}>
                           {" "}
-                          <button
-                            type="button"
-                            className="linkish status-failed"
-                            title={job.error}
-                            onClick={() => downloadOne(t)}
-                          >
-                            retry
-                          </button>
-                          <span
-                            className="t-sub status-failed"
-                            style={{
-                              display: "inline-block",
-                              maxWidth: 200,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              verticalAlign: "bottom",
-                            }}
-                            title={job.error}
-                          >
-                            {" "}
-                            {job.error || "Download failed"}
-                          </span>
+                          {srcTag} not on {job.source === "tidal" ? "Tidal" : "Spotify"}
+                        </span>
+                      );
+                    if (job.status === "no_match")
+                      return (
+                        <span className="status-partial" title={jobDetail(job)}>
+                          {" "}
+                          {srcTag} no confident match
+                        </span>
+                      );
+                    if (job.status === "skipped")
+                      return (
+                        <span className="faint" title={jobDetail(job)}>
+                          {" "}
+                          {srcTag} already in library
                         </span>
                       );
                     return (
-                      <button type="button" className="linkish" onClick={() => downloadOne(t)}>
-                        download
-                      </button>
+                      <span>
+                        {" "}
+                        {srcTag}{" "}
+                        <button
+                          type="button"
+                          className="linkish status-failed"
+                          title={jobDetail(job)}
+                          onClick={() => downloadOne(t)}
+                        >
+                          retry
+                        </button>
+                        <span
+                          className="t-sub status-failed"
+                          style={{
+                            display: "inline-block",
+                            maxWidth: 200,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            verticalAlign: "bottom",
+                          }}
+                          title={jobDetail(job)}
+                        >
+                          {" "}
+                          {job.error || "Download failed"}
+                        </span>
+                      </span>
                     );
                   })()}
                 {lidarr &&
