@@ -53,6 +53,8 @@ API_V1 = "https://api.tidal.com/v1"
 API_V2 = "https://openapi.tidal.com/v2"
 COVER_URL = "https://resources.tidal.com/images/{cover}/{size}x{size}.jpg"
 VERIFY_DURATION_TOLERANCE_S = 5.0
+# Bump when resolution rules change so cached resolve rows are re-checked.
+RESOLVER_VERSION = 1
 
 # Tidal bitrates used only for a progress-bar estimate; the real size is read from disk.
 _ESTIMATE_BITRATE = {"high": 1_411_200, "max": 4_608_000}

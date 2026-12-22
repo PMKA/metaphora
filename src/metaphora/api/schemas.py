@@ -227,6 +227,111 @@ class TidalTestOut(BaseModel):
     country: str | None = None
 
 
+class MatchOut(BaseModel):
+    id: str
+    title: str
+    artists: list[str]
+    album: str
+    duration_ms: int | None
+    isrc: str | None
+    playlists: list[str] = []
+    decision: str
+    method: str = ""
+    score: float | None = None
+    reason: str = ""
+    reason_key: str = ""
+    reason_label: str = ""
+    tidal_id: str | None = None
+    tidal_title: str | None = None
+    tidal_artist: str | None = None
+    tidal_duration_s: int | None = None
+    tidal_isrc: str | None = None
+    resolver_version: int
+    resolved_at: datetime
+    ignored: bool = False
+    in_library: bool = False
+    job_status: str | None = None
+    job_source: str | None = None
+    job_provider_id: str | None = None
+
+
+class MatchIgnoredIn(BaseModel):
+    ignored: bool = True
+
+
+class MatchQueueIn(BaseModel):
+    track_ids: list[str] | None = None
+
+
+class MatchQueueOut(BaseModel):
+    queued: int
+    skipped_not_match: int = 0
+    skipped_ignored: int = 0
+    skipped_in_library: int = 0
+    skipped_already_queued: int = 0
+    skipped_same_tidal: int = 0
+    skipped_other: int = 0
+
+
+class UnqueueOut(BaseModel):
+    removed: int
+
+
+class ResolveRequest(BaseModel):
+    track_ids: list[str] | None = None
+    force: bool = False
+
+
+class ResolveStatusOut(BaseModel):
+    running: bool
+    total: int
+    done: int
+    errors: int
+    current: str = ""
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    last_error: str = ""
+
+
+class DownloadProgressOut(BaseModel):
+    queued: int
+    running: int
+    done: int
+    failed: int
+    refused: int
+    skipped: int
+    total: int
+    done_last_hour: int
+    per_hour: float
+    eta_hours: float | None = None
+    bytes_done_total: int
+    avg_mb_per_track: float | None = None
+    est_remaining_gb: float | None = None
+    paused: bool = False
+    paused_until: datetime | None = None
+    tidal_paused_until: datetime | None = None
+    spotify_paused_until: datetime | None = None
+    last_error: str = ""
+    last_error_title: str | None = None
+    last_error_at: datetime | None = None
+
+
+class PauseIn(BaseModel):
+    source: Literal["tidal", "spotify", "all"] = "all"
+    minutes: int = Field(default=60, ge=1, le=7 * 24 * 60)
+
+
+class ResumeIn(BaseModel):
+    source: Literal["tidal", "spotify", "all"] = "all"
+
+
+class PauseOut(BaseModel):
+    paused: bool = False
+    paused_until: datetime | None = None
+    tidal_paused_until: datetime | None = None
+    spotify_paused_until: datetime | None = None
+
+
 class RunOut(BaseModel):
     id: int
     trigger: str

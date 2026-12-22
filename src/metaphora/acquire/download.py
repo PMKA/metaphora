@@ -23,6 +23,7 @@ from pathlib import Path
 
 from sqlalchemy import func, select
 
+from metaphora.acquire.resolve_store import record_from_outcome, upsert_record
 from metaphora.acquire.tidal import (
     TIDAL_QUALITIES,
     TidalError,
@@ -479,6 +480,34 @@ class Downloader:
         await store.set(f"{source}:pause_streak", str(streak + 1))
         return until
 
+    async def pause(self, source: str, minutes: int) -> datetime:
+        """Pause one provider's queue for ``minutes`` (never shortens an existing pause)."""
+        from metaphora.db.engine import DbKeyValueStore
+
+        if source not in PROVIDERS:
+            raise ValueError("Unknown download source")
+        until = datetime.now(UTC) + timedelta(minutes=minutes)
+        current = await self.paused_until(source)
+        if current is not None and current >= until:
+            return current
+        await DbKeyValueStore(self.db, prefix="dl:").set(
+            f"{source}:paused_until", until.isoformat()
+        )
+        return until
+
+    async def resume(self, source: str) -> None:
+        """Clear a pause (auto or manual) for one provider."""
+        from metaphora.db.engine import DbKeyValueStore
+
+        if source not in PROVIDERS:
+            raise ValueError("Unknown download source")
+        store = DbKeyValueStore(self.db, prefix="dl:")
+        await store.set(f"{source}:paused_until", None)
+        await store.set(f"{source}:pause_streak", None)
+        if source == "spotify":
+            await store.set("paused_until", None)
+            await store.set("pause_streak", None)
+
     async def _hourly_used(self) -> int:
         since = utcnow() - timedelta(hours=1)
         async with self.db.session() as s:
@@ -781,6 +810,10 @@ class Downloader:
         except TidalError as exc:
             await self._finish(job, "failed", error=str(exc)[:500])
             return
+
+        record = record_from_outcome(track.source_id, outcome)
+        if record is not None:
+            await upsert_record(self.db, record)
 
         if outcome.status == "already_in_library":
             await self._finish(job, "skipped", error=outcome.reason or "Already in the library")

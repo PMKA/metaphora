@@ -138,3 +138,36 @@ def test_migration_0006_download_source_composite_pk(tmp_path: Path) -> None:
     finally:
         con.close()
     assert rows == [("sp1",)]
+
+
+def test_migration_0007_creates_resolve_results_table(tmp_path: Path) -> None:
+    db_path = tmp_path / "old.db"
+    cfg = _config(db_path)
+    command.upgrade(cfg, "0006")
+    assert "resolve_results" not in _tables(db_path)
+
+    command.upgrade(cfg, "head")
+    assert "resolve_results" in _tables(db_path)
+    con = sqlite3.connect(db_path)
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(resolve_results)")}
+    finally:
+        con.close()
+    assert {
+        "source_id",
+        "decision",
+        "method",
+        "score",
+        "reason",
+        "tidal_id",
+        "tidal_title",
+        "tidal_artist",
+        "tidal_duration_s",
+        "tidal_isrc",
+        "resolver_version",
+        "resolved_at",
+        "ignored",
+    } <= cols
+
+    command.downgrade(cfg, "0006")
+    assert "resolve_results" not in _tables(db_path)
