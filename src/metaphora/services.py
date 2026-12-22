@@ -16,7 +16,7 @@ from metaphora.acquire.inbox import InboxImporter
 from metaphora.acquire.lidarr import LidarrClient
 from metaphora.acquire.resolve_store import ResolveRunner
 from metaphora.acquire.tags import FileTags
-from metaphora.acquire.tidal import TidalFetcher
+from metaphora.acquire.tidal import TidalFetcher, TidalTrack
 from metaphora.config import Settings
 from metaphora.core.auth import AuthService
 from metaphora.core.http import new_client
@@ -197,10 +197,21 @@ class Services:
             result = await self.engine.run(trigger, only, offline)
         except AlreadyRunning:
             return None
-        if self.downloader is not None and await self.downloader.auto_enabled():
-            queued = await self.downloader.enqueue_missing()
-            if queued:
-                log.info("Auto-download queued %d missing track(s).", queued)
+        if (
+            not offline
+            and trigger in ("schedule", "startup", "manual")
+            and self.downloader is not None
+            and await self.downloader.auto_enabled()
+        ):
+            result_auto = await self.downloader.auto_fetch()
+            queued = int(result_auto.get("queued", 0))
+            album_tracks = int(result_auto.get("album_tracks", 0))
+            if queued or album_tracks:
+                log.info(
+                    "Auto-fetch queued %d new track(s)%s.",
+                    queued,
+                    f" + {album_tracks} album track(s)" if album_tracks else "",
+                )
         return result
 
     def _build_library_check(self) -> Callable[[Track], Awaitable[bool]] | None:
@@ -218,6 +229,34 @@ class Services:
                 isrc=track.isrc,
             )
             return await dedup(tags)
+
+        return check
+
+    def album_presence_check(self) -> Callable[[TidalTrack, str, str], Awaitable[bool]]:
+        """True when a Tidal album track is already in the Navidrome library."""
+        dedup = self._navidrome_dedup()
+        if dedup is None:
+
+            async def never(tt: TidalTrack, album_title: str, album_artist: str) -> bool:
+                return False
+
+            return never
+
+        async def check(tt: TidalTrack, album_title: str, album_artist: str) -> bool:
+            artists = [str(a) for a in (tt.artists or []) if a] or (
+                [album_artist] if album_artist else []
+            )
+            tags = FileTags(
+                title=tt.title,
+                artist=", ".join(artists),
+                album_artist=tt.album_artist or album_artist or (artists[0] if artists else ""),
+                album=tt.album or album_title,
+                isrc=tt.isrc,
+            )
+            try:
+                return await dedup(tags)
+            except Exception:
+                return False
 
         return check
 

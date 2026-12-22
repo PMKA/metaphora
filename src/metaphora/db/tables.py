@@ -59,6 +59,8 @@ class Playlist(Base):
     status: Mapped[str] = mapped_column(String(32), default="new")
     error: Mapped[str | None] = mapped_column(Text)
     last_synced_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    # True when a sync discovered this playlist while auto-follow was on.
+    auto_followed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
 
 class PlaylistTrack(Base):
@@ -178,6 +180,37 @@ class Download(Base):
     alternatives: Mapped[list[Any]] = mapped_column(JSON, default=list)
     # A person picked this exact Tidal candidate ("Use this").
     chosen_candidate_id: Mapped[str | None] = mapped_column(String(64))
+    # Album fill: the album group this row belongs to (null for ordinary song jobs).
+    album_group_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    # Snapshot of the Tidal album track's own metadata, so an album child job
+    # (which has no row in ``tracks``) can be verified and tagged on its own.
+    album: Mapped[str] = mapped_column(String(500), default="", server_default="")
+    album_artist: Mapped[str | None] = mapped_column(String(500))
+    album_date: Mapped[str | None] = mapped_column(String(32))
+    album_total: Mapped[int | None] = mapped_column(Integer)
+    track_number: Mapped[int | None] = mapped_column(Integer)
+    disc_number: Mapped[int | None] = mapped_column(Integer)
+    isrc: Mapped[str | None] = mapped_column(String(32))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    # True when the automatic sync fetcher queued this job.
+    auto: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+
+
+class AlbumGroup(Base):
+    """One album being fetched as a group of track jobs (album fill)."""
+
+    __tablename__ = "album_groups"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tidal_album_id: Mapped[str] = mapped_column(String(64), index=True)
+    title: Mapped[str] = mapped_column(String(500), default="")
+    artist: Mapped[str] = mapped_column(String(500), default="")
+    year: Mapped[str | None] = mapped_column(String(16))
+    track_total: Mapped[int] = mapped_column(Integer, default=0)
+    in_library: Mapped[int] = mapped_column(Integer, default=0)
+    paused: Mapped[bool] = mapped_column(Boolean, default=False)
+    cancelled: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
 class ResolveResult(Base):

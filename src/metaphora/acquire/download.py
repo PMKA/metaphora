@@ -25,6 +25,14 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from metaphora.acquire.albums import (
+    ALBUM_MODES,
+    DEFAULT_ALBUM_MODE,
+    AlbumQueueOutcome,
+    AlbumSelection,
+    choose_default_release,
+    exclude_for,
+)
 from metaphora.acquire.resolve_store import record_from_outcome, upsert_record
 from metaphora.acquire.sources import (
     PROVIDERS,
@@ -34,15 +42,17 @@ from metaphora.acquire.sources import (
 )
 from metaphora.acquire.tidal import (
     TIDAL_QUALITIES,
+    TidalAlbum,
     TidalError,
     TidalFetcher,
     TidalMatch,
     TidalRateLimited,
+    TidalTrack,
     TidalUnauthorized,
 )
 from metaphora.config import Settings
 from metaphora.db.engine import Database
-from metaphora.db.tables import Download, Track, utcnow
+from metaphora.db.tables import AlbumGroup, Download, Track, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -105,9 +115,52 @@ REFUSED_STATUSES = frozenset(
         "rate_limited",
         "blocked",
         "needs_review",
+        "cancelled",
     }
 )
 LibraryCheck = Callable[[Track], Awaitable[bool]]
+
+
+def track_from_album_track(
+    tidal_track: TidalTrack, album: TidalAlbum, *, source_id: str | None = None
+) -> Track:
+    """An in-memory Track for an album track that has no row in ``tracks``."""
+    artists = list(tidal_track.artists)
+    if not artists and album.artist:
+        artists = [album.artist]
+    total = tidal_track.album_total or (len(album.tracks) if album.tracks else None)
+    return Track(
+        source_id=source_id or f"tidal:{tidal_track.id}",
+        title=tidal_track.title,
+        artists=artists,
+        album=tidal_track.album or album.title,
+        album_artist=tidal_track.album_artist or album.artist or (artists[0] if artists else None),
+        album_date=tidal_track.album_date or album.year,
+        album_total=total,
+        track_number=tidal_track.track_number,
+        disc_number=tidal_track.disc_number,
+        duration_ms=tidal_track.duration_s * 1000 if tidal_track.duration_s is not None else None,
+        isrc=tidal_track.isrc,
+        url=f"https://tidal.com/track/{tidal_track.id}",
+    )
+
+
+def track_from_download(row: Download) -> Track:
+    """Rebuild the verification tags for an album child job from its own row."""
+    return Track(
+        source_id=row.source_id,
+        title=row.title,
+        artists=list(row.artists or []),
+        album=row.album or "",
+        album_artist=row.album_artist,
+        album_date=row.album_date,
+        album_total=row.album_total,
+        track_number=row.track_number,
+        disc_number=row.disc_number,
+        duration_ms=row.duration_ms,
+        isrc=row.isrc,
+        url=row.url,
+    )
 
 
 class Downloader:
@@ -436,11 +489,14 @@ class Downloader:
         retry: bool = False,
         retry_source: str | None = None,
         pinned_source: str | None = None,
+        auto: bool = False,
+        added_out: list[str] | None = None,
     ) -> int:
         """Queue tracks for download. Returns how many tracks were newly queued.
 
         ``pinned_source`` is a one-off per-row source choice: only that source is
-        used for the job and fallback to another source is disabled.
+        used for the job and fallback to another source is disabled. ``auto`` marks
+        jobs queued by the automatic sync fetcher; ``added_out`` collects their ids.
         """
         qualities = QUALITIES + TIDAL_QUALITIES
         explicit = quality if quality in qualities else None
@@ -510,8 +566,11 @@ class Downloader:
                             candidate.source,
                             chosen_quality.get(candidate.source, ""),
                             pinned=candidate.pinned,
+                            auto=auto,
                         )
                         added += 1
+                        if added_out is not None:
+                            added_out.append(t.source_id)
                         continue
                 if self.library_has is not None:
                     try:
@@ -538,6 +597,7 @@ class Downloader:
                             source,
                             chosen_quality.get(source, ""),
                             pinned=pinned is not None,
+                            auto=auto,
                         )
                     else:
                         s.add(
@@ -549,9 +609,12 @@ class Downloader:
                                 artists=list(t.artists or []),
                                 quality=chosen_quality.get(source, ""),
                                 pinned=pinned is not None,
+                                auto=auto,
                             )
                         )
                     added += 1
+                    if added_out is not None:
+                        added_out.append(t.source_id)
                     break
         if added:
             self.wake()
@@ -608,10 +671,12 @@ class Downloader:
         quality: str,
         *,
         pinned: bool = False,
+        auto: bool = False,
     ) -> None:
         row.status, row.error = "queued", ""
         row.quality = quality
         row.pinned = pinned
+        row.auto = auto
         row.alternatives = []
         row.candidate_tried = []
         row.chosen_candidate_id = None
@@ -626,7 +691,7 @@ class Downloader:
         row.artists = list(track.artists or [])
 
     async def enqueue_missing(self) -> int:
-        """Queue every track that is not in the library yet (auto-download)."""
+        """Queue every track that is not in the library yet (manual bulk helper)."""
         async with self.db.session() as s:
             rows = (
                 (
@@ -641,6 +706,382 @@ class Downloader:
             )
         cap = await self.current_auto_limit()
         return await self.enqueue(list(rows), limit=cap if cap > 0 else None)
+
+    # -- album fill -----------------------------------------------------------
+
+    async def current_album_mode(self) -> str:
+        from metaphora.db.engine import DbKeyValueStore
+
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get("album_mode")
+        return stored if stored in ALBUM_MODES else DEFAULT_ALBUM_MODE
+
+    async def set_album_mode(self, mode: str) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        if mode not in ALBUM_MODES:
+            raise ValueError("Album mode must be song_only, ask or whole_album")
+        await DbKeyValueStore(self.db, prefix="dl:").set("album_mode", mode)
+
+    async def _active_album_group(self, session: Any, tidal_album_id: str) -> AlbumGroup | None:
+        groups: list[AlbumGroup] = list(
+            (
+                await session.scalars(
+                    select(AlbumGroup)
+                    .where(
+                        AlbumGroup.tidal_album_id == tidal_album_id,
+                        AlbumGroup.cancelled.is_(False),
+                    )
+                    .order_by(AlbumGroup.id.desc())
+                )
+            ).all()
+        )
+        for group in groups:
+            if group.paused:
+                return group
+            active = await session.scalar(
+                select(func.count())
+                .select_from(Download)
+                .where(
+                    Download.album_group_id == group.id,
+                    Download.status.in_(("queued", "running")),
+                )
+            )
+            if active:
+                return group
+        return None
+
+    async def enqueue_albums(
+        self,
+        selections: list[AlbumSelection],
+        *,
+        quality: str | None = None,
+        auto: bool = False,
+    ) -> list[AlbumQueueOutcome]:
+        """Queue the missing tracks of each selected release as album child jobs.
+
+        Duplicate guard: an album already queued/downloading reuses its group and
+        only adds tracks that are not already in the library or in the queue.
+        """
+        outcomes: list[AlbumQueueOutcome] = []
+        if not selections:
+            return outcomes
+        mode = await self.source_mode()
+        single = await self.single_source() if mode == "single" else None
+        if not await self.source_enabled("tidal"):
+            raise ValueError("Album downloads need Tidal enabled in Download order")
+        if single is not None and single != "tidal":
+            label = SOURCE_LABELS.get(single, single)
+            raise ValueError(f"Single-source mode allows only {label}; album fill needs Tidal")
+        q = quality if quality in TIDAL_QUALITIES else await self.source_quality("tidal")
+        woke = False
+        for selection in selections:
+            album = selection.album
+            if not album.id or not album.tracks:
+                continue
+            out = AlbumQueueOutcome(
+                album_id=album.id,
+                title=album.title,
+                artist=album.artist,
+                year=album.year,
+                track_total=len(album.tracks) or album.track_total,
+            )
+            excl_ids, excl_isrcs = exclude_for(selection)
+            async with self.db.session() as s:
+                group = await self._active_album_group(s, album.id)
+                existing_group = group is not None
+                to_queue: list[tuple[Any, str, Download | None]] = []
+                for tt in album.tracks:
+                    if not tt.id or tt.atmos_only:
+                        continue
+                    if tt.id in excl_ids:
+                        continue
+                    cand_isrc = (tt.isrc or "").strip().upper()
+                    if cand_isrc and cand_isrc in excl_isrcs:
+                        continue
+                    child_id = f"tidal:{tt.id}"
+                    if group is not None and await s.scalar(
+                        select(func.count())
+                        .select_from(Download)
+                        .where(
+                            Download.album_group_id == group.id,
+                            Download.source_id == child_id,
+                        )
+                    ):
+                        out.skipped_existing += 1
+                        continue
+                    if self.library_has is not None:
+                        try:
+                            if await self.library_has(
+                                track_from_album_track(tt, album, source_id=child_id)
+                            ):
+                                out.skipped_library += 1
+                                continue
+                        except Exception:
+                            log.warning("Library check failed for album track %s", tt.title)
+                    existing = await s.get(Download, (child_id, "tidal"))
+                    if existing is not None and existing.status in (
+                        "queued",
+                        "running",
+                        "done",
+                        "skipped",
+                    ):
+                        out.skipped_existing += 1
+                        continue
+                    duplicate = await s.scalar(
+                        select(func.count())
+                        .select_from(Download)
+                        .where(
+                            Download.source == "tidal",
+                            Download.provider_id == tt.id,
+                            Download.source_id != child_id,
+                            Download.status.in_(("queued", "running", "done")),
+                        )
+                    )
+                    if duplicate:
+                        out.skipped_existing += 1
+                        continue
+                    to_queue.append((tt, child_id, existing))
+                out.in_library = out.skipped_library
+                if group is None and not to_queue:
+                    outcomes.append(out)
+                    continue
+                now = utcnow()
+                if group is None:
+                    group = AlbumGroup(
+                        tidal_album_id=album.id,
+                        title=album.title,
+                        artist=album.artist,
+                        year=album.year,
+                        track_total=out.track_total,
+                        in_library=out.in_library,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    s.add(group)
+                    await s.flush()
+                else:
+                    group.title = album.title or group.title
+                    group.artist = album.artist or group.artist
+                    group.year = album.year or group.year
+                    group.track_total = out.track_total or group.track_total
+                    group.in_library = out.in_library
+                    group.updated_at = now
+                out.group_id = group.id
+                out.existing_group = existing_group
+                out.group_paused = bool(group.paused)
+                for tt, child_id, existing in to_queue:
+                    source_track = track_from_album_track(tt, album, source_id=child_id)
+                    if existing is not None:
+                        await self._reset_row(existing, source_track, "tidal", q, pinned=True)
+                        row = existing
+                    else:
+                        row = Download(
+                            source_id=child_id,
+                            source="tidal",
+                            url=source_track.url or f"https://tidal.com/track/{tt.id}",
+                            title=tt.title,
+                            artists=list(tt.artists) or ([album.artist] if album.artist else []),
+                            quality=q,
+                            pinned=True,
+                        )
+                        s.add(row)
+                    row.album_group_id = group.id
+                    row.chosen_candidate_id = tt.id
+                    row.provider_id = tt.id
+                    row.album = source_track.album or ""
+                    row.album_artist = source_track.album_artist
+                    row.album_date = source_track.album_date
+                    row.album_total = source_track.album_total
+                    row.track_number = source_track.track_number
+                    row.disc_number = source_track.disc_number
+                    row.isrc = source_track.isrc
+                    row.duration_ms = source_track.duration_ms
+                    row.url = source_track.url or row.url
+                    row.title = tt.title
+                    row.artists = list(source_track.artists or [])
+                    row.status = "queued"
+                    row.error = ""
+                    row.provider_id = tt.id
+                    row.auto = auto
+                    row.updated_at = now
+                    out.queued += 1
+            outcomes.append(out)
+            woke = woke or out.queued > 0
+        if woke:
+            self.wake()
+        return outcomes
+
+    async def album_groups(self) -> list[AlbumGroup]:
+        async with self.db.session() as s:
+            rows = (
+                await s.scalars(select(AlbumGroup).order_by(AlbumGroup.id.desc()).limit(100))
+            ).all()
+        return list(rows)
+
+    async def pause_album_group(self, group_id: int) -> AlbumGroup | None:
+        async with self.db.session() as s:
+            group = await s.get(AlbumGroup, group_id)
+            if group is None:
+                return None
+            group.paused = True
+            group.updated_at = utcnow()
+        return group
+
+    async def resume_album_group(self, group_id: int) -> AlbumGroup | None:
+        async with self.db.session() as s:
+            group = await s.get(AlbumGroup, group_id)
+            if group is None:
+                return None
+            group.paused = False
+            group.cancelled = False
+            group.updated_at = utcnow()
+        self.wake()
+        return group
+
+    async def cancel_album_group(self, group_id: int) -> AlbumGroup | None:
+        """Stop the group's remaining queued jobs; a running job finishes."""
+        async with self.db.session() as s:
+            group = await s.get(AlbumGroup, group_id)
+            if group is None:
+                return None
+            now = utcnow()
+            rows = (
+                await s.scalars(
+                    select(Download).where(
+                        Download.album_group_id == group_id, Download.status == "queued"
+                    )
+                )
+            ).all()
+            for row in rows:
+                row.status, row.error, row.updated_at = "cancelled", "Album cancelled", now
+            group.cancelled = True
+            group.paused = False
+            group.updated_at = now
+        return group
+
+    # -- automatic sync fetch ---------------------------------------------------
+
+    async def auto_follow_enabled(self) -> bool:
+        from metaphora.db.engine import DbKeyValueStore
+
+        return await DbKeyValueStore(self.db, prefix="dl:").get("auto_follow") == "1"
+
+    async def set_auto_follow(self, on: bool) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        await DbKeyValueStore(self.db, prefix="dl:").set("auto_follow", "1" if on else "0")
+
+    async def auto_paused(self) -> bool:
+        from metaphora.db.engine import DbKeyValueStore
+
+        return await DbKeyValueStore(self.db, prefix="dl:").get("auto_paused") == "1"
+
+    async def set_auto_paused(self, paused: bool) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        await DbKeyValueStore(self.db, prefix="dl:").set("auto_paused", "1" if paused else "0")
+
+    async def auto_since(self) -> datetime | None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        raw = await DbKeyValueStore(self.db, prefix="dl:").get("auto_since")
+        if not raw:
+            return None
+        try:
+            value = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+    async def auto_last(self) -> dict[str, Any] | None:
+        import json
+
+        from metaphora.db.engine import DbKeyValueStore
+
+        raw = await DbKeyValueStore(self.db, prefix="dl:").get("auto_last")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    async def auto_fetch(self) -> dict[str, Any]:
+        """Queue tracks first seen after auto was turned on and never queued before.
+
+        Never touches the pre-existing backlog: only tracks whose ``first_seen`` is
+        at or after the moment auto was enabled, with no download row of any status.
+        """
+        import json
+
+        from metaphora.db.engine import DbKeyValueStore
+
+        store = DbKeyValueStore(self.db, prefix="dl:")
+        if not await self.auto_enabled() or await self.auto_paused():
+            return {"queued": 0, "albums": 0, "album_tracks": 0, "skipped": "off"}
+        since = await self.auto_since()
+        if since is None:
+            since = utcnow()
+            await store.set("auto_since", since.isoformat())
+            return {"queued": 0, "albums": 0, "album_tracks": 0, "skipped": "no baseline"}
+        async with self.db.session() as s:
+            rows = (
+                await s.scalars(
+                    select(Track.source_id)
+                    .where(
+                        Track.target_id.is_(None),
+                        Track.url.is_not(None),
+                        Track.first_seen >= since,
+                        ~select(Download.source_id)
+                        .where(Download.source_id == Track.source_id)
+                        .exists(),
+                    )
+                    .order_by(Track.first_seen, Track.source_id)
+                )
+            ).all()
+        cap = await self.current_auto_limit()
+        ids = list(rows)[: cap if cap > 0 else None]
+        added: list[str] = []
+        queued = await self.enqueue(ids, auto=True, added_out=added) if ids else 0
+        album_tracks = 0
+        albums = 0
+        if added and await self.current_album_mode() == "whole_album" and self.tidal is not None:
+            selections: list[AlbumSelection] = []
+            for track_id in added:
+                async with self.db.session() as s:
+                    track = await s.get(Track, track_id)
+                if track is None:
+                    continue
+                try:
+                    outcome = await self.tidal.resolve(track)
+                    if outcome.status != "matched" or outcome.match is None:
+                        continue
+                    releases = await self.tidal.releases_for(track, outcome.match.track)
+                except TidalError:
+                    continue
+                album = choose_default_release(
+                    releases, outcome.match.track.album_id or None, track.album or ""
+                )
+                if album is not None:
+                    selections.append(
+                        AlbumSelection(album=album, song=track, matched=outcome.match.track)
+                    )
+            if selections:
+                try:
+                    results = await self.enqueue_albums(selections, auto=True)
+                except ValueError:
+                    results = []
+                albums = len([r for r in results if r.queued > 0])
+                album_tracks = sum(r.queued for r in results)
+        payload: dict[str, Any] = {
+            "at": utcnow().isoformat(),
+            "queued": queued,
+            "albums": albums,
+            "album_tracks": album_tracks,
+        }
+        await store.set("auto_last", json.dumps(payload))
+        return payload
 
     async def enqueue_fallback(self, track_id: str, after_source: str) -> bool:
         """After a provider refuses, queue the next enabled provider for the track.
@@ -682,10 +1123,13 @@ class Downloader:
                     return False  # one attempt per source per track, all tried
                 quality = candidate_quality[source]
                 chain: list[Any] = []
+                auto_queued = False
                 for r in existing:
                     att = r.attempts if isinstance(r.attempts, list) else []
                     if len(att) > len(chain):
                         chain = [dict(e) for e in att if isinstance(e, dict)]
+                    if r.auto:
+                        auto_queued = True
                 s.add(
                     Download(
                         source_id=track.source_id,
@@ -695,6 +1139,7 @@ class Downloader:
                         artists=list(track.artists or []),
                         quality=quality,
                         attempts=chain,
+                        auto=auto_queued,
                     )
                 )
                 created = True
@@ -848,7 +1293,16 @@ class Downloader:
     async def set_auto(self, on: bool) -> None:
         from metaphora.db.engine import DbKeyValueStore
 
-        await DbKeyValueStore(self.db, prefix="dl:").set("auto", "1" if on else "0")
+        store = DbKeyValueStore(self.db, prefix="dl:")
+        if on:
+            was_on = await self.auto_enabled()
+            if not was_on or await store.get("auto_since") is None:
+                # Only tracks first seen from now on may be auto-fetched; the existing
+                # backlog never is.
+                await store.set("auto_since", utcnow().isoformat())
+            await store.set("auto", "1")
+        else:
+            await store.set("auto", "0")
 
     async def jobs(self, limit: int = 200) -> list[Download]:
         async with self.db.session() as s:
@@ -894,6 +1348,11 @@ class Downloader:
             mode = await self.source_mode()
             single = await self.single_source() if mode == "single" else None
             async with self.db.session() as s:
+                paused_groups = set(
+                    (
+                        await s.scalars(select(AlbumGroup.id).where(AlbumGroup.paused.is_(True)))
+                    ).all()
+                )
                 rows = list(
                     (
                         await s.scalars(
@@ -905,6 +1364,8 @@ class Downloader:
                 )
                 now = utcnow()
                 for row in rows:
+                    if row.album_group_id is not None and row.album_group_id in paused_groups:
+                        continue
                     source = row.source or "spotify"
                     if mode == "single" and single is not None and source != single:
                         label = SOURCE_LABELS.get(single, single)
@@ -1062,8 +1523,13 @@ class Downloader:
         async with self.db.session() as s:
             track = await s.get(Track, job.source_id)
         if track is None:
-            await self._finish(job, "failed", error="Track no longer exists")
-            return
+            if job.album_group_id is not None:
+                # Album child jobs have no row in ``tracks``: verify and tag against
+                # the Tidal album track metadata stored on the job itself.
+                track = track_from_download(job)
+            else:
+                await self._finish(job, "failed", error="Track no longer exists")
+                return
         if self.library_has is not None:
             try:
                 if await self.library_has(track):

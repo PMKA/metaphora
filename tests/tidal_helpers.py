@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from metaphora.acquire.tags import write_full_tags
-from metaphora.acquire.tidal import TidalTrack
+from metaphora.acquire.tidal import TidalAlbum, TidalTrack
 from metaphora.config import Settings
 from metaphora.db.engine import Database
 from metaphora.db.tables import Download, Track
@@ -106,12 +106,14 @@ class FakeApi:
         by_isrc: dict[str, list[TidalTrack]] | None = None,
         search: dict[str, list[TidalTrack]] | None = None,
         default_search: list[TidalTrack] | None = None,
+        albums: dict[str, TidalAlbum] | None = None,
         subscription: dict[str, Any] | None = None,
         subscription_error: Exception | None = None,
     ) -> None:
         self.isrc_map = by_isrc or {}
         self.search_map = search or {}
         self.default_search = default_search or []
+        self.albums = albums or {}
         self.subscription_data = subscription or {}
         self.subscription_error = subscription_error
         self.calls: list[str] = []
@@ -139,6 +141,10 @@ class FakeApi:
                 return t
         return None
 
+    async def album(self, album_id: str) -> TidalAlbum | None:
+        self.calls.append(f"album:{album_id}")
+        return self.albums.get(album_id)
+
     async def ping(self) -> None:
         self.calls.append("ping")
 
@@ -155,6 +161,7 @@ def tidal_track(
     title: str = "Fake Song",
     artists: tuple[str, ...] = ("Fake Artist",),
     album: str = "Album",
+    album_id: str = "",
     duration_s: int | None = 200,
     isrc: str | None = "TIDALISRC",
     cover_id: str | None = None,
@@ -162,6 +169,10 @@ def tidal_track(
     audio_quality: str = "",
     stream_ready: bool | None = None,
     allow_streaming: bool | None = None,
+    track_number: int | None = None,
+    disc_number: int | None = None,
+    album_date: str | None = None,
+    album_total: int | None = None,
 ) -> TidalTrack:
     return TidalTrack(
         id=tid,
@@ -176,6 +187,32 @@ def tidal_track(
         audio_quality=audio_quality,
         stream_ready=stream_ready,
         allow_streaming=allow_streaming,
+        track_number=track_number,
+        disc_number=disc_number,
+        album_date=album_date,
+        album_total=album_total,
+        album_id=album_id,
+    )
+
+
+def tidal_album(
+    album_id: str,
+    title: str = "Album",
+    artist: str = "Fake Artist",
+    *,
+    year: str | None = "2020",
+    tracks: list[TidalTrack] | None = None,
+    track_total: int | None = None,
+) -> TidalAlbum:
+    items = list(tracks or [])
+    return TidalAlbum(
+        id=album_id,
+        title=title,
+        artist=artist,
+        album_artist=artist,
+        year=year,
+        track_total=track_total if track_total is not None else len(items),
+        tracks=tuple(items),
     )
 
 

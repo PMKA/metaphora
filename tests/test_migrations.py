@@ -171,3 +171,42 @@ def test_migration_0007_creates_resolve_results_table(tmp_path: Path) -> None:
 
     command.downgrade(cfg, "0006")
     assert "resolve_results" not in _tables(db_path)
+
+
+def test_migration_0010_adds_album_groups_and_auto_columns(tmp_path: Path) -> None:
+    db_path = tmp_path / "old.db"
+    cfg = _config(db_path)
+    command.upgrade(cfg, "0009")
+    assert "album_groups" not in _tables(db_path)
+    assert "auto" not in _download_columns(db_path)
+    con = sqlite3.connect(db_path)
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(playlists)")}
+    finally:
+        con.close()
+    assert "auto_followed" not in cols
+
+    command.upgrade(cfg, "head")
+    assert {"album_groups"} <= _tables(db_path)
+    assert {
+        "album_group_id",
+        "album",
+        "album_artist",
+        "album_date",
+        "album_total",
+        "track_number",
+        "disc_number",
+        "isrc",
+        "duration_ms",
+        "auto",
+    } <= _download_columns(db_path)
+    con = sqlite3.connect(db_path)
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(playlists)")}
+    finally:
+        con.close()
+    assert "auto_followed" in cols
+
+    command.downgrade(cfg, "0009")
+    assert "album_groups" not in _tables(db_path)
+    assert "album_group_id" not in _download_columns(db_path)

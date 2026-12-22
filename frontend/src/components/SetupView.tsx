@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type Status } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
+import { AutoCard } from "./AutoCard";
 import { SourceSettings } from "./SourceSettings";
 
 export function SetupView({ status, onChange }: { status: Status; onChange: () => void }) {
@@ -257,6 +258,32 @@ export function SetupView({ status, onChange }: { status: Status; onChange: () =
               {dlSettings.error ? dlSettings.error : "Checking download sources…"}
             </p>
           )}
+
+          <hr className="rule" />
+          <h2 className="page-title">Albums</h2>
+          <p>
+            When you download a single song, what should happen to the rest of its album?
+            Album tracks come from the matched Tidal release; each one is verified (FLAC, ISRC,
+            title, artist, duration ±5 s) and tracks already in your library are skipped.
+          </p>
+          <label className="form-label">
+            When I download a single song
+            <select
+              className="field"
+              value={dlSettings.data?.album_mode ?? "ask"}
+              onChange={async (e) => {
+                await api.setDownloadSettings({ album_mode: e.target.value as "song_only" | "ask" | "whole_album" });
+                await dlSettings.reload();
+              }}
+            >
+              <option value="song_only">Song only</option>
+              <option value="ask">Ask each time (default)</option>
+              <option value="whole_album">Always whole album</option>
+            </select>
+          </label>
+
+          <hr className="rule" />
+          <AutoCard />
 
           <hr className="rule" />
           <p className="dim" style={{ fontSize: "var(--f-xs)" }}>

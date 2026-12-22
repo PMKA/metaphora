@@ -4,7 +4,7 @@ import asyncio
 import logging
 import secrets
 from datetime import datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -12,6 +12,12 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
 
 from metaphora import __version__
+from metaphora.acquire.albums import (
+    AlbumInfo,
+    AlbumSelection,
+    compute_album_info,
+    plan_albums,
+)
 from metaphora.acquire.download import REFUSED_STATUSES, Downloader
 from metaphora.acquire.lidarr import LidarrError
 from metaphora.acquire.links import store_links
@@ -44,6 +50,7 @@ from metaphora.core.http import HttpError
 from metaphora.core.models import SourceTrack
 from metaphora.core.schedule import Schedule, ScheduleError, Scheduler
 from metaphora.db.tables import (
+    AlbumGroup,
     Download,
     Import,
     Override,
@@ -203,6 +210,7 @@ def _playlist_out(p: Playlist) -> S.PlaylistOut:
         skipped=p.skipped,
         synced_at=p.last_synced_at,
         target_id=p.target_id,
+        auto_followed=bool(p.auto_followed),
     )
 
 
@@ -488,6 +496,176 @@ def _downloader(svc: Services) -> Downloader:
     return svc.downloader
 
 
+def _album_info_out(info: AlbumInfo, *, album_queued: bool) -> S.AlbumInfoOut:
+    def rel_out(status: Any) -> S.AlbumReleaseOut:
+        album = status.album
+        return S.AlbumReleaseOut(
+            album_id=album.id,
+            title=album.title,
+            artist=album.artist,
+            year=album.year,
+            track_total=album.track_total or len(album.tracks),
+            is_compilation=status.is_compilation,
+            is_single=status.is_single,
+            is_matched=status.is_matched,
+            is_default=status.is_default,
+        )
+
+    selected = next((r for r in info.releases if r.is_default), None)
+    return S.AlbumInfoOut(
+        track_id=info.track_id,
+        decision=info.decision,
+        reason=info.reason,
+        tidal_track_id=info.matched.id if info.matched is not None else None,
+        release=rel_out(selected) if selected is not None else None,
+        releases=[rel_out(r) for r in info.releases],
+        tracks=[
+            S.AlbumTrackOut(
+                tidal_id=t.track.id,
+                title=t.track.title,
+                artist=t.track.artist,
+                track_number=t.track.track_number,
+                disc_number=t.track.disc_number,
+                duration_s=t.track.duration_s,
+                isrc=t.track.isrc,
+                in_library=t.in_library,
+                missing=t.missing,
+                is_song=t.is_song,
+            )
+            for t in info.tracks
+        ],
+        in_library=info.in_library,
+        missing=info.missing,
+        missing_excluding_song=info.missing_excluding_song,
+        est_mb=info.est_mb,
+        est_minutes=info.est_minutes,
+        album_queued=album_queued,
+    )
+
+
+async def _tidal_quality(svc: Services) -> str:
+    dl = svc.downloader
+    return await dl.source_quality("tidal") if dl is not None else svc.settings.tidal_quality
+
+
+async def _album_preconditions(svc: Services, dl: Downloader) -> None:
+    """Album fill is fetched from the Tidal release, so Tidal must be allowed."""
+    if svc.tidal is None or not svc.tidal.configured():
+        raise HTTPException(400, "Album fill needs Tidal configured")
+    if not await dl.source_enabled("tidal"):
+        raise HTTPException(400, "Album fill needs Tidal enabled in Download order")
+    if await dl.source_mode() == "single":
+        single = await dl.single_source()
+        if single is not None and single != "tidal":
+            raise HTTPException(
+                400, "Album fill needs Tidal; single-source mode allows another source"
+            )
+
+
+async def _album_selections(
+    svc: Services,
+    dl: Downloader,
+    track_ids: list[str],
+    *,
+    album_id: str | None = None,
+) -> list[AlbumSelection]:
+    if svc.tidal is None:
+        return []
+    async with svc.db.session() as s:
+        rows = (
+            (await s.execute(select(Track).where(Track.source_id.in_(track_ids)))).scalars().all()
+        )
+    by_id = {t.source_id: t for t in rows}
+    presence = svc.album_presence_check()
+    quality = await _tidal_quality(svc)
+    selections: list[AlbumSelection] = []
+    for track_id in track_ids:
+        track = by_id.get(track_id)
+        if track is None or track.target_id is not None:
+            continue
+        try:
+            info = await compute_album_info(
+                svc.tidal,
+                track,
+                album_id=album_id if len(track_ids) == 1 else None,
+                in_library=presence,
+                quality=quality,
+                hourly_cap=svc.settings.tidal_hourly_cap,
+            )
+        except TidalError as exc:
+            log.warning("Album info for %s failed: %s", track.title, exc)
+            continue
+        if info.album is None:
+            continue
+        selections.append(AlbumSelection(album=info.album, song=track, matched=info.matched))
+    return selections
+
+
+async def _album_groups_out(svc: Services, groups: list[AlbumGroup]) -> list[S.AlbumGroupOut]:
+    if not groups:
+        return []
+    ids = [g.id for g in groups]
+    async with svc.db.session() as s:
+        rows = (await s.scalars(select(Download).where(Download.album_group_id.in_(ids)))).all()
+    by_group: dict[int, list[Download]] = {}
+    for row in rows:
+        if row.album_group_id is not None:
+            by_group.setdefault(row.album_group_id, []).append(row)
+    out: list[S.AlbumGroupOut] = []
+    for group in groups:
+        jobs = by_group.get(group.id, [])
+        counts = {
+            "queued": 0,
+            "running": 0,
+            "done": 0,
+            "failed": 0,
+            "refused": 0,
+            "cancelled": 0,
+            "skipped": 0,
+        }
+        for job in jobs:
+            if job.status in counts:
+                counts[job.status] += 1
+            elif job.status in REFUSED_STATUSES:
+                counts["refused"] += 1
+            else:
+                counts["failed"] += 1
+        to_fetch = len(jobs) - counts["cancelled"]
+        if group.cancelled:
+            status = "cancelled"
+        elif group.paused:
+            status = "paused"
+        elif counts["queued"] == 0 and counts["running"] == 0:
+            status = "done"
+        else:
+            status = "active"
+        out.append(
+            S.AlbumGroupOut(
+                id=group.id,
+                tidal_album_id=group.tidal_album_id,
+                title=group.title,
+                artist=group.artist,
+                year=group.year,
+                track_total=group.track_total,
+                in_library=group.in_library,
+                paused=bool(group.paused),
+                cancelled=bool(group.cancelled),
+                status=status,
+                queued=counts["queued"],
+                running=counts["running"],
+                done=counts["done"],
+                failed=counts["failed"],
+                refused=counts["refused"],
+                cancelled_jobs=counts["cancelled"],
+                to_fetch=to_fetch,
+                fetched=counts["done"],
+                created_at=group.created_at,
+                updated_at=group.updated_at,
+            )
+        )
+    return out
+
+
 @router.get("/downloads", response_model=list[S.DownloadOut])
 async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
     cap = min(limit, 500)
@@ -514,6 +692,12 @@ async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
         for imp in imports:
             if imp.dest_path:
                 dest_by_name[imp.file_name] = imp.dest_path
+    group_titles: dict[int, str] = {}
+    group_ids = sorted({r.album_group_id for r in rows if r.album_group_id is not None})
+    if group_ids:
+        async with svc.db.session() as s:
+            groups = (await s.scalars(select(AlbumGroup).where(AlbumGroup.id.in_(group_ids)))).all()
+        group_titles = {g.id: f"{g.artist} — {g.title}" if g.artist else g.title for g in groups}
     return [
         S.DownloadOut(
             id=r.source_id,
@@ -543,6 +727,9 @@ async def downloads(svc: Svc, limit: int = 200) -> list[S.DownloadOut]:
                 if isinstance(entry, dict)
             ],
             pinned=bool(r.pinned),
+            album_group_id=r.album_group_id,
+            album_title=group_titles.get(r.album_group_id or -1),
+            auto=bool(r.auto),
             candidate_tried=list(r.candidate_tried or []),
             alternatives=list(r.alternatives or []),
             created_at=r.created_at,
@@ -673,11 +860,26 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
                 .all()
             )
     if not ids:
-        return {"queued": 0}
+        return {
+            "queued": 0,
+            "album_tracks_queued": 0,
+            "albums_queued": 0,
+            "album_tracks_in_library": 0,
+        }
     if body.source and not body.retry:
         problem = await _pinned_source_error(svc, body.source)
         if problem:
             raise HTTPException(400, problem)
+    album_mode = await dl.current_album_mode()
+    include_albums = body.include_albums
+    if include_albums is None:
+        include_albums = album_mode == "whole_album"
+    if body.retry:
+        include_albums = False
+    if body.album_id and not body.retry:
+        include_albums = True
+    if include_albums:
+        await _album_preconditions(svc, dl)
     try:
         queued = await dl.enqueue(
             ids,
@@ -688,7 +890,133 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"queued": queued}
+    album_tracks_queued = 0
+    albums_queued = 0
+    album_in_library = 0
+    if include_albums and svc.tidal is not None:
+        selections = await _album_selections(svc, dl, ids, album_id=body.album_id)
+        if selections:
+            try:
+                outcomes = await dl.enqueue_albums(selections, quality=body.quality)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            album_tracks_queued = sum(o.queued for o in outcomes)
+            albums_queued = len([o for o in outcomes if o.queued > 0])
+            album_in_library = sum(o.skipped_library for o in outcomes)
+    return {
+        "queued": queued,
+        "album_tracks_queued": album_tracks_queued,
+        "albums_queued": albums_queued,
+        "album_tracks_in_library": album_in_library,
+    }
+
+
+@router.post("/downloads/album/info", response_model=S.AlbumInfoOut)
+async def album_info(body: S.AlbumInfoIn, svc: Svc) -> S.AlbumInfoOut:
+    """The matched release, other releases and the missing-track count for one row."""
+    if svc.tidal is None or not svc.tidal.configured():
+        raise HTTPException(400, "Tidal is not configured")
+    async with svc.db.session() as s:
+        track = await s.get(Track, body.track_id)
+    if track is None:
+        raise HTTPException(404, "No such track")
+    try:
+        info = await compute_album_info(
+            svc.tidal,
+            track,
+            album_id=body.album_id,
+            in_library=svc.album_presence_check(),
+            quality=await _tidal_quality(svc),
+            hourly_cap=svc.settings.tidal_hourly_cap,
+        )
+    except TidalError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    album_queued = False
+    if info.album is not None and svc.downloader is not None:
+        async with svc.db.session() as s:
+            album_queued = await svc.downloader._active_album_group(s, info.album.id) is not None
+    return _album_info_out(info, album_queued=album_queued)
+
+
+@router.post("/downloads/albums/plan", response_model=S.AlbumPlanOut)
+async def album_plan(body: S.AlbumPlanIn, svc: Svc) -> S.AlbumPlanOut:
+    """Cost of "Queue songs + albums" for the selected rows, before confirming."""
+    if svc.tidal is None or not svc.tidal.configured():
+        raise HTTPException(400, "Tidal is not configured")
+    async with svc.db.session() as s:
+        rows = (
+            (await s.execute(select(Track).where(Track.source_id.in_(body.track_ids))))
+            .scalars()
+            .all()
+        )
+    by_id = {t.source_id: t for t in rows}
+    ordered = [by_id[i] for i in body.track_ids if i in by_id and by_id[i].target_id is None]
+    if not ordered:
+        return S.AlbumPlanOut()
+    try:
+        plan = await plan_albums(
+            svc.tidal,
+            ordered,
+            in_library=svc.album_presence_check(),
+            quality=await _tidal_quality(svc),
+            hourly_cap=svc.settings.tidal_hourly_cap,
+        )
+    except TidalError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return S.AlbumPlanOut(
+        songs=plan.songs,
+        albums=plan.albums,
+        album_tracks=plan.album_tracks,
+        in_library=plan.in_library,
+        est_mb=plan.est_mb,
+        est_gb=round(plan.est_mb / 1024, 2),
+        est_minutes=plan.est_minutes,
+        skipped=plan.skipped,
+    )
+
+
+@router.get("/downloads/album-groups", response_model=list[S.AlbumGroupOut])
+async def download_album_groups(svc: Svc) -> list[S.AlbumGroupOut]:
+    if svc.downloader is not None:
+        groups = await svc.downloader.album_groups()
+    else:
+        async with svc.db.session() as s:
+            groups = list(
+                (await s.scalars(select(AlbumGroup).order_by(AlbumGroup.id.desc()))).all()
+            )
+    return await _album_groups_out(svc, groups)
+
+
+async def _one_album_group(svc: Services, group_id: int) -> S.AlbumGroupOut:
+    async with svc.db.session() as s:
+        group = await s.get(AlbumGroup, group_id)
+    if group is None:
+        raise HTTPException(404, "No such album group")
+    return (await _album_groups_out(svc, [group]))[0]
+
+
+@router.post("/downloads/album-groups/{group_id}/pause", response_model=S.AlbumGroupOut)
+async def pause_album_group(group_id: int, svc: Svc) -> S.AlbumGroupOut:
+    dl = _downloader(svc)
+    if await dl.pause_album_group(group_id) is None:
+        raise HTTPException(404, "No such album group")
+    return await _one_album_group(svc, group_id)
+
+
+@router.post("/downloads/album-groups/{group_id}/resume", response_model=S.AlbumGroupOut)
+async def resume_album_group(group_id: int, svc: Svc) -> S.AlbumGroupOut:
+    dl = _downloader(svc)
+    if await dl.resume_album_group(group_id) is None:
+        raise HTTPException(404, "No such album group")
+    return await _one_album_group(svc, group_id)
+
+
+@router.post("/downloads/album-groups/{group_id}/cancel", response_model=S.AlbumGroupOut)
+async def cancel_album_group(group_id: int, svc: Svc) -> S.AlbumGroupOut:
+    dl = _downloader(svc)
+    if await dl.cancel_album_group(group_id) is None:
+        raise HTTPException(404, "No such album group")
+    return await _one_album_group(svc, group_id)
 
 
 async def _source_entries(
@@ -983,6 +1311,7 @@ async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
         tidal_enabled=tidal_enabled,
         tidal_quality=tidal_quality,
         tidal_hourly_cap=s.tidal_hourly_cap,
+        album_mode=await dl.current_album_mode() if dl else "ask",
         tidal=tidal_status_out,
         spotify=spotify_status_out,
     )
@@ -1027,6 +1356,11 @@ async def put_download_settings(body: S.DownloadSettingsIn, svc: Svc) -> S.Downl
         await dl.set_tidal_enabled(body.tidal_enabled)
     if body.tidal_quality is not None:
         await dl.set_tidal_quality(body.tidal_quality)
+    if body.album_mode is not None:
+        try:
+            await dl.set_album_mode(body.album_mode)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     return await download_settings(svc)
 
 
@@ -1395,6 +1729,129 @@ async def resume_downloads(body: S.ResumeIn, svc: Svc) -> S.PauseOut:
     for source in _sources_for(body.source):
         await dl.resume(source)
     return await _pause_out(svc)
+
+
+# -- Auto (steady-state auto-fetch + auto-follow) --------------------------------
+
+
+async def _auto_status(svc: Services) -> S.AutoStatusOut:
+    dl = svc.downloader
+    s = svc.settings
+    enabled = await dl.auto_enabled() if dl else s.download_auto
+    paused = await dl.auto_paused() if dl else False
+    follow = await dl.auto_follow_enabled() if dl else False
+    since = await dl.auto_since() if dl else None
+    max_run = await dl.current_auto_limit() if dl else s.download_auto_limit
+    album_mode = await dl.current_album_mode() if dl else "ask"
+    raw_last = await dl.auto_last() if dl else None
+    last_run: S.AutoLastRunOut | None = None
+    if raw_last:
+        at: datetime | None = None
+        if isinstance(raw_last.get("at"), str):
+            try:
+                at = datetime.fromisoformat(raw_last["at"])
+            except ValueError:
+                at = None
+        last_run = S.AutoLastRunOut(
+            at=at,
+            queued=int(raw_last.get("queued") or 0),
+            albums=int(raw_last.get("albums") or 0),
+            album_tracks=int(raw_last.get("album_tracks") or 0),
+        )
+    async with svc.db.session() as db:
+        last_sync_at = await db.scalar(
+            select(func.max(Run.finished_at)).where(Run.status.in_(("ok", "partial", "failed")))
+        )
+        auto_rows = (await db.scalars(select(Download).where(Download.auto.is_(True)))).all()
+        all_rows = (await db.scalars(select(Download))).all()
+        playlists = (
+            await db.scalars(
+                select(Playlist)
+                .where(Playlist.auto_followed.is_(True), Playlist.present.is_(True))
+                .order_by(func.lower(Playlist.name))
+            )
+        ).all()
+    auto_jobs: dict[str, int] = {
+        "queued": 0,
+        "running": 0,
+        "done": 0,
+        "failed": 0,
+        "refused": 0,
+        "skipped": 0,
+        "other": 0,
+    }
+    for row in auto_rows:
+        if row.status in auto_jobs:
+            auto_jobs[row.status] += 1
+        elif row.status in REFUSED_STATUSES:
+            auto_jobs["refused"] += 1
+        else:
+            auto_jobs["other"] += 1
+    waiting = {
+        "failed": sum(1 for r in all_rows if r.status == "failed"),
+        "not_streamable": sum(1 for r in all_rows if r.status == "not_streamable"),
+        "needs_review": sum(1 for r in all_rows if r.status == "needs_review"),
+    }
+    next_sync_at = None
+    if svc.scheduler is not None:
+        next_sync_at = await svc.scheduler.compute_next()
+    return S.AutoStatusOut(
+        enabled=enabled,
+        paused=paused,
+        follow_new_playlists=follow,
+        since=since,
+        max_per_run=max_run,
+        hourly_cap=s.tidal_hourly_cap,
+        album_mode=album_mode,
+        last_sync_at=last_sync_at,
+        next_sync_at=next_sync_at,
+        last_run=last_run,
+        auto_jobs=auto_jobs,
+        waiting=waiting,
+        auto_followed_playlists=[
+            S.AutoPlaylistOut(
+                id=p.source_id,
+                name=p.name,
+                owner=p.owner,
+                url=p.url,
+                total=p.total,
+                enabled=bool(p.enabled),
+                synced_at=p.last_synced_at,
+            )
+            for p in playlists
+        ],
+    )
+
+
+@router.get("/auto", response_model=S.AutoStatusOut)
+async def auto_status(svc: Svc) -> S.AutoStatusOut:
+    return await _auto_status(svc)
+
+
+@router.put("/auto", response_model=S.AutoStatusOut)
+async def put_auto(body: S.AutoSettingsIn, svc: Svc) -> S.AutoStatusOut:
+    dl = _downloader(svc)
+    if body.enabled is not None:
+        await dl.set_auto(body.enabled)
+    if body.paused is not None:
+        await dl.set_auto_paused(body.paused)
+    if body.follow_new_playlists is not None:
+        await dl.set_auto_follow(body.follow_new_playlists)
+    if body.max_per_run is not None:
+        await dl.set_auto_limit(body.max_per_run)
+    return await _auto_status(svc)
+
+
+@router.post("/auto/playlists/{playlist_id}/unfollow", response_model=S.AutoStatusOut)
+async def unfollow_auto_playlist(playlist_id: str, svc: Svc) -> S.AutoStatusOut:
+    """Stop syncing an auto-followed playlist. It is never unfollowed automatically."""
+    async with svc.db.session() as s:
+        playlist = await s.get(Playlist, playlist_id)
+        if playlist is None:
+            raise HTTPException(404, "No such playlist")
+        playlist.enabled = False
+        playlist.auto_followed = False
+    return await _auto_status(svc)
 
 
 # -- Browser auth: setup, login, TOTP ------------------------------------------

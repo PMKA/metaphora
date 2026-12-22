@@ -16,20 +16,54 @@ export function TrackTable({
   showPlaylists,
   onChanged,
   extraAction,
+  extraPanel,
+  selectable,
+  selected,
+  onToggleSelect,
+  onToggleAll,
+  menuOpenId,
+  onMenuOpenChange,
 }: {
   tracks: Track[];
   numbered?: boolean;
   showPlaylists?: boolean;
   onChanged: () => void;
   extraAction?: (t: Track) => React.ReactNode;
+  extraPanel?: (t: Track) => React.ReactNode;
+  selectable?: boolean;
+  selected?: Set<string>;
+  onToggleSelect?: (id: string, checked: boolean) => void;
+  onToggleAll?: (checked: boolean) => void;
+  menuOpenId?: string | null;
+  onMenuOpenChange?: (id: string | null) => void;
 }) {
   const [open, setOpen] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState<string | null>(null);
+  const openMenu = menuOpenId !== undefined ? menuOpenId : menuOpen;
+  const setOpenMenu = (id: string | null) => {
+    if (onMenuOpenChange) onMenuOpenChange(id);
+    if (menuOpenId === undefined) setMenuOpen(id);
+  };
+  const selectableTracks = tracks.filter((t) => !t.target_id);
+  const allSelected =
+    selectableTracks.length > 0 &&
+    selectableTracks.every((t) => selected?.has(t.id));
   return (
     <table className="tbl">
       <thead>
         <tr>
+          {selectable && (
+            <th className="sel">
+              <input
+                type="checkbox"
+                checked={allSelected}
+                onChange={(e) => onToggleAll?.(e.target.checked)}
+                aria-label="Select all missing tracks"
+              />
+            </th>
+          )}
           {numbered && <th className="num first">#</th>}
-          <th className={numbered ? "" : "first"}>Title</th>
+          <th className={numbered || selectable ? "" : "first"}>Title</th>
           <th className="hide-sm">Album</th>
           {showPlaylists && <th className="hide-sm">On</th>}
           <th className="num">Time</th>
@@ -41,8 +75,20 @@ export function TrackTable({
           const missing = !t.target_id;
           return (
             <tr key={`${t.id}-${i}`} className={missing ? "missing" : ""}>
+              {selectable && (
+                <td className="sel">
+                  {missing && (
+                    <input
+                      type="checkbox"
+                      checked={!!selected?.has(t.id)}
+                      onChange={(e) => onToggleSelect?.(t.id, e.target.checked)}
+                      aria-label={`Select ${t.title}`}
+                    />
+                  )}
+                </td>
+              )}
               {numbered && <td className="num first">{(t.position ?? i) + 1}</td>}
-              <td className={numbered ? "" : "first"}>
+              <td className={numbered || selectable ? "" : "first"}>
                 <div className="t-title">{t.title}</div>
                 <div className="t-sub">{t.artists.join(", ")}</div>
                 {t.album && <div className="t-sub only-sm">{t.album}</div>}
@@ -78,7 +124,13 @@ export function TrackTable({
                     </div>
                     <div className="row-actions">
                       {extraAction?.(t)}
-                      <details className="menu">
+                      <details
+                        className="menu"
+                        open={openMenu === t.id}
+                        onToggle={(e) =>
+                          setOpenMenu(e.currentTarget.open ? t.id : openMenu === t.id ? null : openMenu)
+                        }
+                      >
                         <summary>More</summary>
                         <div className="menu-panel">
                           {t.links.length > 0 && <div className="menu-label">Buy or rip</div>}
@@ -87,6 +139,7 @@ export function TrackTable({
                               {l.store}
                             </a>
                           ))}
+                          {extraPanel && openMenu === t.id && extraPanel(t)}
                           <button
                             type="button"
                             className="menu-item"

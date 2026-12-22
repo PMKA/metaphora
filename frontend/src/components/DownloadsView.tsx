@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { api, type DownloadJob, type DownloadProgress } from "../lib/api";
+import { Fragment, useState } from "react";
+import { api, type AlbumGroup, type DownloadJob, type DownloadProgress } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { when } from "../lib/format";
 import { State } from "./State";
@@ -17,6 +17,7 @@ const LABEL: Record<DownloadJob["status"], string> = {
   skipped: "Already in library",
   rate_limited: "Rate limited",
   blocked: "Refused (source settings)",
+  cancelled: "Cancelled",
 };
 
 const CLASS: Record<DownloadJob["status"], string> = {
@@ -32,6 +33,7 @@ const CLASS: Record<DownloadJob["status"], string> = {
   skipped: "badge muted",
   rate_limited: "badge warn",
   blocked: "badge warn",
+  cancelled: "badge muted",
 };
 
 function sourceLabel(source: string): string {
@@ -306,10 +308,99 @@ function BatchPanel({
   );
 }
 
+function AlbumGroupRow({
+  group,
+  busy,
+  onPause,
+  onResume,
+  onCancel,
+}: {
+  group: AlbumGroup;
+  busy: boolean;
+  onPause: (id: number) => void;
+  onResume: (id: number) => void;
+  onCancel: (id: number) => void;
+}) {
+  const pct = group.to_fetch > 0 ? Math.round((group.fetched / group.to_fetch) * 100) : 0;
+  const bits = [
+    `${group.to_fetch} of ${group.track_total} to fetch`,
+    `${group.in_library} already in library`,
+    group.fetched > 0 && `${group.fetched} done`,
+    group.running > 0 && `${group.running} downloading`,
+    group.queued > 0 && `${group.queued} queued`,
+    group.failed > 0 && `${group.failed} failed`,
+    group.refused > 0 && `${group.refused} refused`,
+    group.cancelled_jobs > 0 && `${group.cancelled_jobs} cancelled`,
+  ].filter(Boolean);
+  const badge =
+    group.status === "paused"
+      ? "badge warn"
+      : group.status === "cancelled"
+        ? "badge muted"
+        : group.status === "done"
+          ? "badge ok"
+          : "badge active";
+  return (
+    <tr className={`album-group-row ${group.status}`}>
+      <td colSpan={4}>
+        <div className="album-group-head">
+          <div className="album-group-main">
+            <div className="t-title">
+              Album · {group.artist ? `${group.artist} — ` : ""}
+              {group.title}
+              {group.year ? ` (${group.year})` : ""}
+              <span className={`${badge} album-group-badge`}>
+                {group.status === "active" ? "Downloading" : group.status}
+              </span>
+            </div>
+            <div className="t-sub">{bits.join(" · ")}</div>
+            <div className="progress-track" aria-label={`${pct}% of the album settled`}>
+              <i style={{ width: `${pct}%` }} />
+            </div>
+          </div>
+          <div className="batch-controls">
+            {group.status === "paused" ? (
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={busy}
+                onClick={() => onResume(group.id)}
+              >
+                Resume
+              </button>
+            ) : (
+              !group.cancelled && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={busy || group.status === "done"}
+                  onClick={() => onPause(group.id)}
+                >
+                  Pause
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              className="btn sm"
+              disabled={busy || group.cancelled || group.status === "done"}
+              onClick={() => onCancel(group.id)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
 export function DownloadsView() {
   const jobs = useAsync(api.downloads, [], 2000);
   const progress = useAsync(api.downloadProgress, [], 3000);
   const dlSettings = useAsync(api.downloadSettings, [], 10000);
+  const albumGroups = useAsync(api.albumGroups, [], 2500);
+  const [groupBusy, setGroupBusy] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
   const [pauseError, setPauseError] = useState<string | null>(null);
   const tidalPaused = dlSettings.data?.tidal?.paused_until ?? null;
@@ -329,6 +420,18 @@ export function DownloadsView() {
     job.status === "no_flac" ||
     job.status === "rate_limited" ||
     job.status === "blocked";
+
+  const groupAction = async (fn: (id: number) => Promise<AlbumGroup>, id: number) => {
+    setGroupBusy(true);
+    try {
+      await fn(id);
+      await albumGroups.reload();
+      await jobs.reload();
+      await progress.reload();
+    } finally {
+      setGroupBusy(false);
+    }
+  };
 
   const pause = async () => {
     setPauseBusy(true);
@@ -437,8 +540,39 @@ export function DownloadsView() {
                 </tr>
               </thead>
               <tbody>
-                {list.map((j) => (
-                  <tr key={`${j.id}-${j.source}`}>
+                {(albumGroups.data ?? []).map((g) => {
+                  const children = list.filter((j) => j.album_group_id === g.id);
+                  return (
+                    <Fragment key={`group-${g.id}`}>
+                      <AlbumGroupRow
+                        group={g}
+                        busy={groupBusy}
+                        onPause={(id) => void groupAction(api.pauseAlbumGroup, id)}
+                        onResume={(id) => void groupAction(api.resumeAlbumGroup, id)}
+                        onCancel={(id) => void groupAction(api.cancelAlbumGroup, id)}
+                      />
+                      {children.map((j) => renderJobRow(j, true))}
+                    </Fragment>
+                  );
+                })}
+                {list
+                  .filter(
+                    (j) =>
+                      j.album_group_id == null ||
+                      !(albumGroups.data ?? []).some((g) => g.id === j.album_group_id),
+                  )
+                  .map((j) => renderJobRow(j, false))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+
+  function renderJobRow(j: DownloadJob, child: boolean) {
+    return (
+                  <tr key={`${j.id}-${j.source}`} className={child ? "album-child-row" : ""}>
                     <td className="first">
                       <div className="t-title">{j.title}</div>
                       <div className="t-sub">
@@ -467,12 +601,6 @@ export function DownloadsView() {
                       {when(j.updated_at)}
                     </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-      </main>
-    </div>
-  );
+    );
+  }
 }

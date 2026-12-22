@@ -70,6 +70,7 @@ class PlaylistOut(BaseModel):
     skipped: int
     synced_at: datetime | None
     target_id: str | None
+    auto_followed: bool = False
 
 
 class PlaylistPatch(BaseModel):
@@ -117,6 +118,10 @@ class DownloadRequest(BaseModel):
     quality: Literal["best", "flac", "ogg320", "ogg160", "aac", "high", "max"] | None = None
     retry: bool = False
     source: str | None = None
+    # Album fill: True/False forces the choice; None follows the household album mode.
+    include_albums: bool | None = None
+    # Explicit release pick for a single row (Tidal album id).
+    album_id: str | None = None
 
 
 class DownloadAttemptOut(BaseModel):
@@ -147,6 +152,9 @@ class DownloadOut(BaseModel):
     candidate_tried: list[dict[str, Any]] = []
     alternatives: list[dict[str, Any]] = []
     pinned: bool = False
+    album_group_id: int | None = None
+    album_title: str | None = None
+    auto: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -247,6 +255,7 @@ class DownloadSettingsOut(BaseModel):
     tidal_enabled: bool = True
     tidal_quality: str = "high"
     tidal_hourly_cap: int = 100
+    album_mode: str = "ask"
     tidal: TidalStatusOut
     spotify: SpotifyStatusOut
 
@@ -263,6 +272,138 @@ class DownloadSettingsIn(BaseModel):
     spotify_enabled: bool | None = None
     tidal_enabled: bool | None = None
     tidal_quality: Literal["high", "max"] | None = None
+    album_mode: Literal["song_only", "ask", "whole_album"] | None = None
+
+
+class AlbumReleaseOut(BaseModel):
+    album_id: str
+    title: str
+    artist: str = ""
+    year: str | None = None
+    track_total: int = 0
+    is_compilation: bool = False
+    is_single: bool = False
+    is_matched: bool = False
+    is_default: bool = False
+
+
+class AlbumTrackOut(BaseModel):
+    tidal_id: str
+    title: str
+    artist: str = ""
+    track_number: int | None = None
+    disc_number: int | None = None
+    duration_s: int | None = None
+    isrc: str | None = None
+    in_library: bool = False
+    missing: bool = True
+    is_song: bool = False
+
+
+class AlbumInfoIn(BaseModel):
+    track_id: str
+    album_id: str | None = None
+
+
+class AlbumInfoOut(BaseModel):
+    track_id: str
+    decision: str = "match"
+    reason: str = ""
+    tidal_track_id: str | None = None
+    release: AlbumReleaseOut | None = None
+    releases: list[AlbumReleaseOut] = []
+    tracks: list[AlbumTrackOut] = []
+    in_library: int = 0
+    missing: int = 0
+    missing_excluding_song: int = 0
+    est_mb: float = 0.0
+    est_minutes: float | None = None
+    album_queued: bool = False
+
+
+class AlbumPlanIn(BaseModel):
+    track_ids: list[str] = []
+
+
+class AlbumPlanOut(BaseModel):
+    songs: int = 0
+    albums: int = 0
+    album_tracks: int = 0
+    in_library: int = 0
+    est_mb: float = 0.0
+    est_gb: float = 0.0
+    est_minutes: float | None = None
+    skipped: int = 0
+
+
+class DownloadQueueOut(BaseModel):
+    queued: int
+    album_tracks_queued: int = 0
+    albums_queued: int = 0
+    album_tracks_in_library: int = 0
+
+
+class AlbumGroupOut(BaseModel):
+    id: int
+    tidal_album_id: str
+    title: str
+    artist: str = ""
+    year: str | None = None
+    track_total: int = 0
+    in_library: int = 0
+    paused: bool = False
+    cancelled: bool = False
+    status: str = "active"
+    queued: int = 0
+    running: int = 0
+    done: int = 0
+    failed: int = 0
+    refused: int = 0
+    cancelled_jobs: int = 0
+    to_fetch: int = 0
+    fetched: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class AutoPlaylistOut(BaseModel):
+    id: str
+    name: str
+    owner: str = ""
+    url: str | None = None
+    total: int = 0
+    enabled: bool = False
+    synced_at: datetime | None = None
+
+
+class AutoLastRunOut(BaseModel):
+    at: datetime | None = None
+    queued: int = 0
+    albums: int = 0
+    album_tracks: int = 0
+
+
+class AutoStatusOut(BaseModel):
+    enabled: bool = False
+    paused: bool = False
+    follow_new_playlists: bool = False
+    since: datetime | None = None
+    max_per_run: int = 50
+    hourly_cap: int = 100
+    album_mode: str = "ask"
+    last_sync_at: datetime | None = None
+    next_sync_at: datetime | None = None
+    last_run: AutoLastRunOut | None = None
+    auto_jobs: dict[str, int] = {}
+    waiting: dict[str, int] = {}
+    auto_followed_playlists: list[AutoPlaylistOut] = []
+
+
+class AutoSettingsIn(BaseModel):
+    enabled: bool | None = None
+    paused: bool | None = None
+    follow_new_playlists: bool | None = None
+    max_per_run: int | None = Field(default=None, ge=0)
 
 
 class DownloadSourcesOut(BaseModel):

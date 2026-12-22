@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type DownloadJob, type Track } from "../lib/api";
+import { api, type AlbumPlan, type DownloadJob, type Track } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
+import { AlbumFillPanel } from "./AlbumFill";
 import { TrackTable } from "./TrackTable";
 import { State } from "./State";
 import { CandidateList, SourceSelect, sourceSelectionText } from "./SourcePick";
@@ -16,8 +17,12 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const [playlistFilter, setPlaylistFilter] = useState(initialParams.get("playlist") ?? "all");
   const [query, setQuery] = useState(initialParams.get("q") ?? "");
   const [picked, setPicked] = useState<Record<string, string>>({});
-  const [reviewOnly, setReviewOnly] = useState(false);
+  const [reviewOnly, setReviewOnly] = useState(initialParams.get("review") === "1");
   const [candidateBusy, setCandidateBusy] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
+  const [bulkPlan, setBulkPlan] = useState<AlbumPlan | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const pickOf = (id: string) => picked[id] ?? "auto";
   const chosenSource = (id: string) => {
     const value = pickOf(id);
@@ -35,9 +40,10 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     const params = new URLSearchParams();
     if (playlistFilter !== "all") params.set("playlist", playlistFilter);
     if (query.trim()) params.set("q", query.trim());
+    if (reviewOnly) params.set("review", "1");
     const qs = params.toString();
     history.replaceState(null, "", qs ? `#missing?${qs}` : "#missing");
-  }, [playlistFilter, query]);
+  }, [playlistFilter, query, reviewOnly]);
 
   const rows = useMemo(() => {
     const list = [...(missing.data ?? [])];
@@ -135,11 +141,93 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
 
   const downloadOne = async (t: Track, source?: string, retry = false) => {
     setNote(null);
+    const albumMode = settings.data?.album_mode ?? "ask";
+    if (!retry && albumMode === "ask") {
+      // Ask each time: open the row's More panel with the album offer.
+      setMenuOpenId(t.id);
+      return;
+    }
     try {
-      await api.downloadQueue({ track_ids: [t.id], source, retry });
+      await api.downloadQueue({
+        track_ids: [t.id],
+        source,
+        retry,
+        include_albums: !retry && albumMode === "whole_album",
+      });
       jobs.reload();
     } catch (e) {
       setNote(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const toggleSelect = (id: string, checked: boolean) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+    setBulkPlan(null);
+  };
+  const toggleAll = (checked: boolean) => {
+    setSelected(
+      checked ? new Set(filtered.filter((t) => !t.target_id).map((t) => t.id)) : new Set(),
+    );
+    setBulkPlan(null);
+  };
+  const selectedIds = [...selected].filter((id) => filtered.some((t) => t.id === id));
+
+  const queueSelectedSongs = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setNote(null);
+    setBulkPlan(null);
+    try {
+      const res = await api.downloadQueue({ track_ids: selectedIds, include_albums: false });
+      jobs.reload();
+      setSelected(new Set());
+      setNote(`Queued ${res.queued} song${res.queued === 1 ? "" : "s"}.`);
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const planSelectedAlbums = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setNote(null);
+    try {
+      setBulkPlan(await api.albumPlan(selectedIds));
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const confirmSelectedAlbums = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setNote(null);
+    try {
+      const res = await api.downloadQueue({ track_ids: selectedIds, include_albums: true });
+      jobs.reload();
+      setBulkPlan(null);
+      setSelected(new Set());
+      const extra = res.album_tracks_queued ?? 0;
+      const albums = res.albums_queued ?? 0;
+      setNote(
+        `Queued ${res.queued} song${res.queued === 1 ? "" : "s"}` +
+          (extra > 0
+            ? ` + ${extra} album track${extra === 1 ? "" : "s"} from ${albums} album${albums === 1 ? "" : "s"}.`
+            : " (no extra album tracks were needed)."),
+      );
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -265,34 +353,69 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                 />{" "}
                 at a time
               </label>
-              <label className="faint dl-opt">
-                <input
-                  type="checkbox"
-                  checked={settings.data?.auto ?? false}
-                  onChange={async (e) => {
-                    await api.setDownloadSettings({ auto: e.target.checked });
-                    settings.reload();
-                  }}
-                />{" "}
-                auto-download after each sync
-              </label>
-              {settings.data?.auto && (
-                <label className="faint dl-opt">
-                  max{" "}
-                  <input
-                    type="number"
-                    className="field num-in"
-                    min={0}
-                    max={5000}
-                    value={settings.data.max_auto}
-                    onChange={async (e) => {
-                      const value = Math.max(0, Number(e.target.value) || 0);
-                      await api.setDownloadSettings({ max_auto: value });
-                      settings.reload();
-                    }}
-                  />{" "}
-                  per sync
-                </label>
+            </div>
+          )}
+          {dlEnabled && selectedIds.length > 0 && (
+            <div className="select-bar panel" aria-label="Bulk actions">
+              <b>{selectedIds.length} selected</b>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={bulkBusy}
+                onClick={() => void queueSelectedSongs()}
+              >
+                Queue songs
+              </button>
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={bulkBusy}
+                onClick={() => void planSelectedAlbums()}
+              >
+                Queue songs + albums
+              </button>
+              <button
+                type="button"
+                className="linkish"
+                onClick={() => {
+                  setSelected(new Set());
+                  setBulkPlan(null);
+                }}
+              >
+                clear selection
+              </button>
+              {bulkPlan && (
+                <div className="bulk-plan">
+                  <div>
+                    Queue <b>{bulkPlan.songs}</b> song{bulkPlan.songs === 1 ? "" : "s"}
+                    {bulkPlan.album_tracks > 0
+                      ? ` + ${bulkPlan.album_tracks} album track${bulkPlan.album_tracks === 1 ? "" : "s"} (${bulkPlan.albums} album${bulkPlan.albums === 1 ? "" : "s"})`
+                      : " (every album track is already in the library or queued)"}
+                    {bulkPlan.in_library > 0
+                      ? ` · ${bulkPlan.in_library} already in your library`
+                      : ""}
+                  </div>
+                  <div className="t-sub">
+                    ≈ {bulkPlan.est_gb >= 1 ? `${bulkPlan.est_gb} GB` : `${Math.round(bulkPlan.est_mb)} MB`}
+                    {bulkPlan.est_minutes != null
+                      ? ` · ≈ ${bulkPlan.est_minutes < 1 ? "under a minute" : `${Math.round(bulkPlan.est_minutes)} min`} at Tidal's hourly cap`
+                      : ""}
+                    {bulkPlan.skipped > 0 ? ` · ${bulkPlan.skipped} without a Tidal match skipped` : ""}
+                  </div>
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      disabled={bulkBusy}
+                      onClick={() => void confirmSelectedAlbums()}
+                    >
+                      Confirm — queue songs + albums
+                    </button>
+                    <button type="button" className="linkish" onClick={() => setBulkPlan(null)}>
+                      cancel
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -366,6 +489,26 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
             tracks={filtered}
             showPlaylists
             onChanged={missing.reload}
+            selectable={dlEnabled}
+            selected={selected}
+            onToggleSelect={toggleSelect}
+            onToggleAll={toggleAll}
+            menuOpenId={menuOpenId}
+            onMenuOpenChange={setMenuOpenId}
+            extraPanel={(t) =>
+              dlEnabled ? (
+                <AlbumFillPanel
+                  track={t}
+                  source={chosenSource(t.id)}
+                  albumMode={settings.data?.album_mode}
+                  onDone={(msg) => {
+                    jobs.reload();
+                    setMenuOpenId(null);
+                    if (msg) setNote(msg);
+                  }}
+                />
+              ) : null
+            }
             extraAction={(t) => (
               <>
                 {dlEnabled &&

@@ -49,6 +49,7 @@ export type Playlist = {
   skipped: number;
   synced_at: string | null;
   target_id: string | null;
+  auto_followed?: boolean;
 };
 
 export type Candidate = { id: string; label: string; score: number; duration: number | null };
@@ -128,7 +129,8 @@ export type DownloadJob = {
     | "no_match"
     | "skipped"
     | "rate_limited"
-    | "blocked";
+    | "blocked"
+    | "cancelled";
   error: string;
   file_name: string | null;
   bytes_done: number | null;
@@ -154,8 +156,112 @@ export type DownloadJob = {
     reason?: string;
   }[];
   pinned: boolean;
+  album_group_id?: number | null;
+  album_title?: string | null;
+  auto?: boolean;
   created_at: string;
   updated_at: string;
+};
+
+export type AlbumRelease = {
+  album_id: string;
+  title: string;
+  artist: string;
+  year: string | null;
+  track_total: number;
+  is_compilation: boolean;
+  is_single: boolean;
+  is_matched: boolean;
+  is_default: boolean;
+};
+
+export type AlbumTrack = {
+  tidal_id: string;
+  title: string;
+  artist: string;
+  track_number: number | null;
+  disc_number: number | null;
+  duration_s: number | null;
+  isrc: string | null;
+  in_library: boolean;
+  missing: boolean;
+  is_song: boolean;
+};
+
+export type AlbumInfo = {
+  track_id: string;
+  decision: string;
+  reason: string;
+  tidal_track_id: string | null;
+  release: AlbumRelease | null;
+  releases: AlbumRelease[];
+  tracks: AlbumTrack[];
+  in_library: number;
+  missing: number;
+  missing_excluding_song: number;
+  est_mb: number;
+  est_minutes: number | null;
+  album_queued: boolean;
+};
+
+export type AlbumPlan = {
+  songs: number;
+  albums: number;
+  album_tracks: number;
+  in_library: number;
+  est_mb: number;
+  est_gb: number;
+  est_minutes: number | null;
+  skipped: number;
+};
+
+export type AlbumGroup = {
+  id: number;
+  tidal_album_id: string;
+  title: string;
+  artist: string;
+  year: string | null;
+  track_total: number;
+  in_library: number;
+  paused: boolean;
+  cancelled: boolean;
+  status: "active" | "paused" | "done" | "cancelled" | string;
+  queued: number;
+  running: number;
+  done: number;
+  failed: number;
+  refused: number;
+  cancelled_jobs: number;
+  to_fetch: number;
+  fetched: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AutoPlaylist = {
+  id: string;
+  name: string;
+  owner: string;
+  url: string | null;
+  total: number;
+  enabled: boolean;
+  synced_at: string | null;
+};
+
+export type AutoStatus = {
+  enabled: boolean;
+  paused: boolean;
+  follow_new_playlists: boolean;
+  since: string | null;
+  max_per_run: number;
+  hourly_cap: number;
+  album_mode: "song_only" | "ask" | "whole_album" | string;
+  last_sync_at: string | null;
+  next_sync_at: string | null;
+  last_run: { at: string | null; queued: number; albums: number; album_tracks: number } | null;
+  auto_jobs: Record<string, number>;
+  waiting: Record<string, number>;
+  auto_followed_playlists: AutoPlaylist[];
 };
 
 export type TidalStatus = {
@@ -253,6 +359,7 @@ export type DownloadSettings = {
   tidal_enabled: boolean;
   tidal_quality: string;
   tidal_hourly_cap: number;
+  album_mode: "song_only" | "ask" | "whole_album" | string;
   tidal: TidalStatus;
   spotify: SpotifyStatus;
 };
@@ -525,7 +632,26 @@ export const api = {
     quality?: string;
     retry?: boolean;
     source?: string;
-  }) => call<{ queued: number }>("POST", "/downloads", body),
+    include_albums?: boolean;
+    album_id?: string;
+  }) =>
+    call<{
+      queued: number;
+      album_tracks_queued?: number;
+      albums_queued?: number;
+      album_tracks_in_library?: number;
+    }>("POST", "/downloads", body),
+  albumInfo: (track_id: string, album_id?: string) =>
+    call<AlbumInfo>("POST", "/downloads/album/info", { track_id, album_id: album_id ?? null }),
+  albumPlan: (track_ids: string[]) =>
+    call<AlbumPlan>("POST", "/downloads/albums/plan", { track_ids }),
+  albumGroups: () => call<AlbumGroup[]>("GET", "/downloads/album-groups"),
+  pauseAlbumGroup: (id: number) =>
+    call<AlbumGroup>("POST", `/downloads/album-groups/${id}/pause`),
+  resumeAlbumGroup: (id: number) =>
+    call<AlbumGroup>("POST", `/downloads/album-groups/${id}/resume`),
+  cancelAlbumGroup: (id: number) =>
+    call<AlbumGroup>("POST", `/downloads/album-groups/${id}/cancel`),
   downloadPreview: (track_ids: string[]) =>
     call<DownloadPreview[]>("POST", "/downloads/preview", { track_ids }),
   downloadCandidate: (track_id: string, body: { provider_id?: string; skip?: boolean }) =>
@@ -544,6 +670,7 @@ export const api = {
     spotify_enabled?: boolean;
     tidal_enabled?: boolean;
     tidal_quality?: "high" | "max";
+    album_mode?: "song_only" | "ask" | "whole_album";
   }) => call<DownloadSettings>("PUT", "/downloads/settings", s),
   sourceLoginStart: (source: string) =>
     call<SourceLogin>("POST", `/downloads/sources/${encodeURIComponent(source)}/login`),
@@ -570,4 +697,13 @@ export const api = {
     call<PauseState>("POST", "/downloads/pause", { source, minutes }),
   resumeDownloads: (source: "tidal" | "spotify" | "all" = "all") =>
     call<PauseState>("POST", "/downloads/resume", { source }),
+  autoStatus: () => call<AutoStatus>("GET", "/auto"),
+  saveAuto: (body: {
+    enabled?: boolean;
+    paused?: boolean;
+    follow_new_playlists?: boolean;
+    max_per_run?: number;
+  }) => call<AutoStatus>("PUT", "/auto", body),
+  unfollowAutoPlaylist: (id: string) =>
+    call<AutoStatus>("POST", `/auto/playlists/${encodeURIComponent(id)}/unfollow`),
 };
