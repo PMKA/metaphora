@@ -262,7 +262,8 @@ async def test_api_album_skips_items_that_are_not_tracks(tmp_path: Path) -> None
             mock.get(f"{API_V1}/albums/777/items").mock(return_value=httpx.Response(200, json=page))
             album = await api.album("777")
     assert album is not None
-    assert album.track_total == 1 and [t.id for t in album.tracks] == ["801"]
+    assert len(album.tracks) == 1 and album.track_total == 1
+    assert [t.id for t in album.tracks] == ["801"]
 
 
 async def test_api_album_paginates_items_past_one_hundred(tmp_path: Path) -> None:

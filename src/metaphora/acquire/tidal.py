@@ -431,8 +431,7 @@ def _album_from_v1(
         "cover": data.get("cover"),
         "artist": data.get("artist") or {},
     }
-    raw_items = items if items is not None else data.get("items")
-    item_list = raw_items if isinstance(raw_items, list) else []
+    item_list = items if isinstance(items, list) else []
     tracks: list[TidalTrack] = []
     for raw in item_list:
         state = _album_item_track(raw)
@@ -666,6 +665,7 @@ class TidalApi:
                     },
                 )
             except TidalUnavailable:
+                log.warning("Tidal album items unavailable for album %s", album_id)
                 break
             page_items = page.get("items")
             if not isinstance(page_items, list) or not page_items:
@@ -677,6 +677,8 @@ class TidalApi:
                 break
             if len(page_items) < _ALBUM_ITEMS_LIMIT:
                 break
+        if not items:
+            log.warning("Tidal album %s returned no track items", album_id)
         parsed = _album_from_v1(data, items)
         return parsed if parsed.id else None
 
