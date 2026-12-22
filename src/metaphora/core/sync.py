@@ -71,7 +71,7 @@ class Counters:
 
 
 DEFAULT_COOLDOWN = 30 * 60
-MAX_COOLDOWN = 12 * 3600
+MAX_COOLDOWN = 24 * 3600
 
 
 def comment_for(description: str, source_name: str) -> str:
@@ -315,9 +315,11 @@ class SyncEngine:
                         offline=offline, skip_unchanged=skip_unchanged,
                     )  # fmt: skip
                 except Exception as exc:
-                    if offline or getattr(exc, "status", None) != 429:
+                    if getattr(exc, "status", None) != 429:
                         raise
                     until = await self._set_cooldown(getattr(exc, "retry_after", None))
+                    if offline:
+                        raise
                     local = until.astimezone().strftime("%H:%M")
                     rlog.add(
                         "WARNING",
@@ -441,18 +443,21 @@ class SyncEngine:
         assert target_id is not None
         new_cover_key = _url_key(summary.image_url)
         if (
-            self.target.supports_cover_upload
+            not offline
+            and self.target.supports_cover_upload
             and summary.image_url
             and (created or new_cover_key != cover_key)
         ):
-            cover = await self.source.fetch_cover(summary)
-            if cover:
-                try:
+            # Reading a cover can itself be a rate-limited source request, so an offline
+            # re-match leaves covers alone and a cover problem never fails the playlist.
+            try:
+                cover = await self.source.fetch_cover(summary)
+                if cover:
                     await self.target.set_cover(target_id, *cover)
                     counts.covers += 1
                     cover_key = new_cover_key
-                except Exception as exc:
-                    rlog.add("WARNING", f"{name}: cover not uploaded: {exc}")
+            except Exception as exc:
+                rlog.add("WARNING", f"{name}: cover not uploaded: {exc}")
 
         async with self.db.session() as s:
             row = await s.get(Playlist, summary.source_id)

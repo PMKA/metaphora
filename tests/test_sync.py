@@ -277,3 +277,40 @@ async def test_rate_limit_sets_cooldown_and_falls_back_to_stored(db: Database) -
     source.playlists["p1"].tracks.append(st("s3", "Three"))
     await engine.run()  # full run during the cooldown re-matches from stored tracks
     assert target.playlists["nd1"].track_ids == ("a", "b")
+
+
+async def test_offline_rematch_does_not_fetch_covers(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One")], "u1")
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    await engine.run()
+
+    async def forbidden(summary):  # type: ignore[no-untyped-def]
+        raise AssertionError("covers must not be fetched during an offline re-match")
+
+    source.fetch_cover = forbidden  # type: ignore[method-assign]
+    del target.playlists["nd1"]  # would normally trigger a recreate + cover upload
+    run_id = await engine.run("import", offline=True)
+    assert "nd2" in target.playlists
+    async with db.session() as s:
+        run = await s.get(Run, run_id)
+        assert run and run.status == "ok" and run.errors == 0
+
+
+async def test_cover_failure_does_not_fail_the_playlist(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One")], "u1")
+    target = FakeTarget([lt("a", "One")])
+
+    async def boom(summary):  # type: ignore[no-untyped-def]
+        raise RuntimeError("429 on images")
+
+    source.fetch_cover = boom  # type: ignore[method-assign]
+    engine = SyncEngine(db, source, target)
+    run_id = await engine.run()
+    async with db.session() as s:
+        run = await s.get(Run, run_id)
+        assert run and run.status == "ok" and run.errors == 0
+        p = await s.get(Playlist, "p1")
+        assert p and p.status == "synced"
