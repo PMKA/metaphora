@@ -56,6 +56,53 @@ def v1_track(track_id: int = 111, **overrides: object) -> dict[str, object]:
     return data
 
 
+def v1_album(
+    album_id: int = 777,
+    *,
+    tracks: int = 2,
+    volumes: int = 1,
+    **overrides: object,
+) -> dict[str, object]:
+    """Album detail shape from GET /v1/albums/{id} (no items key)."""
+    data: dict[str, object] = {
+        "id": album_id,
+        "title": "Fake Album",
+        "numberOfTracks": tracks,
+        "numberOfVolumes": volumes,
+        "releaseDate": "2020-05-01",
+        "cover": "a1-b2-c3",
+        "artist": {"id": 1, "name": "Fake Artist"},
+        "artists": [{"id": 1, "name": "Fake Artist"}],
+        "audioQuality": "LOSSLESS",
+    }
+    data.update(overrides)
+    return data
+
+
+def v1_album_item(track_id: int = 601, **overrides: object) -> dict[str, object]:
+    """One entry from GET /v1/albums/{id}/items: {item: <track>, type: "track"}."""
+    fields: dict[str, object] = {
+        "album": {"id": 777, "title": "Fake Album", "cover": "a1-b2-c3"},
+    }
+    fields.update(overrides)
+    return {"item": v1_track(track_id, **fields), "type": "track"}
+
+
+def v1_album_items_page(
+    items: list[dict[str, object]],
+    *,
+    offset: int = 0,
+    total: int | None = None,
+    limit: int = 100,
+) -> dict[str, object]:
+    return {
+        "limit": limit,
+        "offset": offset,
+        "totalNumberOfItems": len(items) if total is None else total,
+        "items": items,
+    }
+
+
 # -- API client -------------------------------------------------------------------
 
 
@@ -112,6 +159,190 @@ async def test_api_search_maps_results_and_appends_version(tmp_path: Path) -> No
     assert tracks[0].audio_modes == ("STEREO",) and not tracks[0].atmos_only
     assert tracks[1].title == "Other"
     assert tracks[1].audio_modes == ("DOLBY_ATMOS",) and tracks[1].atmos_only
+
+
+async def test_api_album_merges_items_endpoint_into_tracks(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl", token="SECRET-TOKEN-XYZ")
+    auth = TidalAuth(tmp_path / "tiddl")
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            detail = mock.get(f"{API_V1}/albums/777").mock(
+                return_value=httpx.Response(200, json=v1_album(777, tracks=2))
+            )
+            items = mock.get(f"{API_V1}/albums/777/items").mock(
+                return_value=httpx.Response(
+                    200,
+                    json=v1_album_items_page(
+                        [
+                            v1_album_item(602, title="First Song", trackNumber=1),
+                            v1_album_item(
+                                603,
+                                title="Second Song",
+                                version="Live",
+                                trackNumber=2,
+                                isrc="TIDALISRC2",
+                            ),
+                        ]
+                    ),
+                )
+            )
+            album = await api.album("777")
+    assert album is not None
+    assert album.id == "777"
+    assert album.title == "Fake Album"
+    assert album.artist == "Fake Artist" and album.album_artist == "Fake Artist"
+    assert album.year == "2020" and album.cover_id == "a1-b2-c3"
+    assert album.track_total == 2 and len(album.tracks) == 2
+    first, second = album.tracks
+    assert first.id == "602" and first.title == "First Song"
+    assert first.artists == ("Fake Artist",) and first.artist == "Fake Artist"
+    assert first.album == "Fake Album" and first.album_artist == "Fake Artist"
+    assert first.album_id == "777" and first.cover_id == "a1-b2-c3"
+    assert first.track_number == 1 and first.disc_number == 1
+    assert first.album_date == "2020-05-01" and first.album_total == 2
+    assert first.duration_s == 200 and first.isrc == "TIDALISRC"
+    assert first.audio_modes == ("STEREO",)
+    assert second.title == "Second Song (Live)" and second.isrc == "TIDALISRC2"
+    assert detail.calls[0].request.url.params["countryCode"] == "NZ"
+    request = items.calls[0].request
+    assert request.headers["authorization"] == "Bearer SECRET-TOKEN-XYZ"
+    assert request.url.params["countryCode"] == "NZ"
+    assert request.url.params["limit"] == "100"
+    assert request.url.params["offset"] == "0"
+
+
+async def test_api_album_uses_release_artist_for_album_artist(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    detail = v1_album(
+        777,
+        tracks=1,
+        artist={"id": 2, "name": "Various Artists"},
+        artists=[{"id": 2, "name": "Various Artists"}],
+    )
+    page = v1_album_items_page(
+        [
+            v1_album_item(
+                901,
+                title="Song",
+                artist={"id": 3, "name": "Track Artist"},
+                artists=[{"id": 3, "name": "Track Artist"}],
+            )
+        ]
+    )
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/albums/777").mock(return_value=httpx.Response(200, json=detail))
+            mock.get(f"{API_V1}/albums/777/items").mock(return_value=httpx.Response(200, json=page))
+            album = await api.album("777")
+    assert album is not None and album.artist == "Various Artists"
+    assert len(album.tracks) == 1
+    track = album.tracks[0]
+    assert track.artists == ("Track Artist",)
+    assert track.album_artist == "Various Artists"
+
+
+async def test_api_album_skips_items_that_are_not_tracks(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    page = v1_album_items_page(
+        [
+            v1_album_item(801, title="Song", trackNumber=1),
+            {"item": v1_track(802, title="Video"), "type": "video"},
+        ]
+    )
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/albums/777").mock(
+                return_value=httpx.Response(200, json=v1_album(777, tracks=1))
+            )
+            mock.get(f"{API_V1}/albums/777/items").mock(return_value=httpx.Response(200, json=page))
+            album = await api.album("777")
+    assert album is not None
+    assert len(album.tracks) == 1 and album.track_total == 1
+    assert [t.id for t in album.tracks] == ["801"]
+
+
+async def test_api_album_paginates_items_past_one_hundred(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    first_page = [v1_album_item(1000 + i, title=f"Track {i}", trackNumber=i) for i in range(100)]
+    second_page = [
+        v1_album_item(1100 + i, title=f"Track {100 + i}", trackNumber=100 + i) for i in range(50)
+    ]
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/albums/777").mock(
+                return_value=httpx.Response(200, json=v1_album(777, tracks=150))
+            )
+            items = mock.get(f"{API_V1}/albums/777/items").mock(
+                side_effect=[
+                    httpx.Response(
+                        200,
+                        json=v1_album_items_page(first_page, offset=0, total=150),
+                    ),
+                    httpx.Response(
+                        200,
+                        json=v1_album_items_page(second_page, offset=100, total=150),
+                    ),
+                ]
+            )
+            album = await api.album("777")
+    assert album is not None
+    assert album.track_total == 150 and len(album.tracks) == 150
+    assert album.tracks[0].id == "1000" and album.tracks[99].id == "1099"
+    assert album.tracks[100].id == "1100" and album.tracks[-1].id == "1149"
+    assert album.tracks[-1].track_number == 149
+    offsets = [c.request.url.params["offset"] for c in items.calls]
+    limits = [c.request.url.params["limit"] for c in items.calls]
+    assert offsets == ["0", "100"] and limits == ["100", "100"]
+
+
+async def test_api_album_keeps_multi_disc_track_numbers(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    items = [
+        v1_album_item(701, title="Disc One One", trackNumber=1, volumeNumber=1),
+        v1_album_item(702, title="Disc One Two", trackNumber=2, volumeNumber=1),
+        v1_album_item(703, title="Disc Two One", trackNumber=1, volumeNumber=2),
+        v1_album_item(704, title="Disc Two Two", trackNumber=2, volumeNumber=2),
+    ]
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/albums/777").mock(
+                return_value=httpx.Response(200, json=v1_album(777, tracks=4, volumes=2))
+            )
+            mock.get(f"{API_V1}/albums/777/items").mock(
+                return_value=httpx.Response(200, json=v1_album_items_page(items))
+            )
+            album = await api.album("777")
+    assert album is not None
+    assert album.track_total == 4 and len(album.tracks) == 4
+    assert [(t.disc_number, t.track_number) for t in album.tracks] == [
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
+    ]
+    assert [t.album_total for t in album.tracks] == [4, 4, 4, 4]
+
+
+async def test_api_album_returns_none_when_album_is_missing(tmp_path: Path) -> None:
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/albums/404").mock(
+                return_value=httpx.Response(404, json={"status": 404})
+            )
+            album = await api.album("404")
+    assert album is None
 
 
 async def test_api_429_and_401_classification(tmp_path: Path) -> None:

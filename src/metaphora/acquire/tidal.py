@@ -58,6 +58,9 @@ API_V1 = "https://api.tidal.com/v1"
 API_V2 = "https://openapi.tidal.com/v2"
 COVER_URL = "https://resources.tidal.com/images/{cover}/{size}x{size}.jpg"
 VERIFY_DURATION_TOLERANCE_S = 5.0
+# Tidal album items are paginated; 100 is the endpoint's page size.
+_ALBUM_ITEMS_LIMIT = 100
+_ALBUM_ITEMS_MAX_PAGES = 100
 # Bump when resolution rules change so cached resolve rows are re-checked.
 RESOLVER_VERSION = 1
 
@@ -392,7 +395,23 @@ class TidalAlbum:
     tracks: tuple[TidalTrack, ...] = ()
 
 
-def _album_from_v1(data: dict[str, Any]) -> TidalAlbum:
+def _album_item_track(raw: Any) -> dict[str, Any] | None:
+    """Unwrap one ``/albums/{id}/items`` entry: ``{item: <track>, type: "track"}``."""
+    if not isinstance(raw, dict):
+        return None
+    entry_type = raw.get("type")
+    if isinstance(entry_type, str) and entry_type and entry_type != "track":
+        return None
+    inner = raw.get("item")
+    if isinstance(inner, dict):
+        return inner if inner.get("id") else None
+    return raw if raw.get("id") else None
+
+
+def _album_from_v1(
+    data: dict[str, Any],
+    items: list[Any] | None = None,
+) -> TidalAlbum:
     artist = ""
     artist_data = data.get("artist")
     if isinstance(artist_data, dict):
@@ -412,13 +431,13 @@ def _album_from_v1(data: dict[str, Any]) -> TidalAlbum:
         "cover": data.get("cover"),
         "artist": data.get("artist") or {},
     }
-    items = data.get("items")
     item_list = items if isinstance(items, list) else []
     tracks: list[TidalTrack] = []
     for raw in item_list:
-        if not isinstance(raw, dict) or not raw.get("id"):
+        state = _album_item_track(raw)
+        if state is None:
             continue
-        entry = dict(raw)
+        entry = dict(state)
         if not isinstance(entry.get("album"), dict):
             entry["album"] = album_ref
         parsed = _track_from_v1(entry)
@@ -428,7 +447,7 @@ def _album_from_v1(data: dict[str, Any]) -> TidalAlbum:
                 title=parsed.title,
                 artists=parsed.artists or ((artist,) if artist else ()),
                 album=parsed.album or str(data.get("title") or ""),
-                album_artist=parsed.album_artist or artist,
+                album_artist=artist or parsed.album_artist,
                 duration_s=parsed.duration_s,
                 isrc=parsed.isrc,
                 track_number=parsed.track_number,
@@ -623,13 +642,44 @@ class TidalApi:
         return [t for t in tracks if t.id][:limit]
 
     async def album(self, album_id: str) -> TidalAlbum | None:
-        """Load a release with its track list (album, EP or single)."""
+        """Load a release with its track list (album, EP or single).
+
+        ``/v1/albums/{id}`` carries the release metadata only; the tracks live at
+        ``/v1/albums/{id}/items`` as ``{item: <track>, type: "track"}`` pages.
+        """
         _, country = await self._token_and_country()
         try:
             data = await self._get_json(f"{API_V1}/albums/{album_id}", {"countryCode": country})
         except TidalUnavailable:
             return None
-        parsed = _album_from_v1(data)
+        items: list[Any] = []
+        offset = 0
+        for _ in range(_ALBUM_ITEMS_MAX_PAGES):
+            try:
+                page = await self._get_json(
+                    f"{API_V1}/albums/{album_id}/items",
+                    {
+                        "countryCode": country,
+                        "limit": _ALBUM_ITEMS_LIMIT,
+                        "offset": offset,
+                    },
+                )
+            except TidalUnavailable:
+                log.warning("Tidal album items unavailable for album %s", album_id)
+                break
+            page_items = page.get("items")
+            if not isinstance(page_items, list) or not page_items:
+                break
+            items.extend(page_items)
+            offset += len(page_items)
+            total = page.get("totalNumberOfItems")
+            if isinstance(total, int) and offset >= total:
+                break
+            if len(page_items) < _ALBUM_ITEMS_LIMIT:
+                break
+        if not items:
+            log.warning("Tidal album %s returned no track items", album_id)
+        parsed = _album_from_v1(data, items)
         return parsed if parsed.id else None
 
     async def ping(self) -> None:
