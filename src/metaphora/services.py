@@ -160,14 +160,18 @@ class Services:
         await self.http.aclose()
         await self.db.close()
 
-    async def run_sync(self, trigger: str, only: set[str] | None = None) -> int | None:
+    async def run_sync(
+        self, trigger: str, only: set[str] | None = None, offline: bool = False
+    ) -> int | None:
+        """Run a sync. ``offline`` matches the stored playlists against the library without
+        asking the source (Spotify) for anything, so it works while rate-limited."""
         if self.engine is None:
             return None
-        if self.source and not (await self.source.status()).ready:
+        if self.source and not offline and not (await self.source.status()).ready:
             log.info("Skipping %s sync: %s is not connected.", trigger, self.source.name)
             return None
         try:
-            result = await self.engine.run(trigger, only)
+            result = await self.engine.run(trigger, only, offline)
         except AlreadyRunning:
             return None
         if self.downloader is not None and await self.downloader.auto_enabled():
@@ -261,7 +265,7 @@ class Services:
                 )
             else:
                 log.info("%d new file(s) imported; matching again.", count)
-            await self.run_sync("import", affected or None)
+            await self.run_sync("import", affected or None, offline=True)
         except Exception:
             log.exception("Rescan after import failed")
         finally:

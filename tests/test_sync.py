@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from sqlalchemy import select
 
 from metaphora.core.models import LibraryTrack, SourceTrack
@@ -49,6 +51,9 @@ async def test_library_growth_and_order_change(db: Database) -> None:
     await engine.run()
     target.tracks.append(lt("b", "Two"))
     source.playlists["p1"].tracks.reverse()
+    # Spotify changes a playlist's snapshot id whenever it is edited or reordered.
+    pl = source.playlists["p1"]
+    pl.summary = replace(pl.summary, snapshot="snap2")
     await engine.run()
     assert target.playlists["nd1"].track_ids == ("b", "a")
 
@@ -193,3 +198,82 @@ async def test_fresh_database_adopts_existing_playlist(db: Database, tmp_path) -
     finally:
         await fresh.close()
     assert list(target.playlists) == ["nd1"]
+
+
+async def test_offline_rematch_makes_no_source_requests(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One"), st("s2", "Two")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    await engine.run()
+    assert target.playlists["nd1"].track_ids == ("a",)
+
+    async def forbidden(*_: object) -> None:
+        raise AssertionError("the source must not be asked for anything")
+
+    source.list_playlists = forbidden  # type: ignore[method-assign,assignment]
+    source.get_playlist = forbidden  # type: ignore[method-assign,assignment]
+    target.tracks.append(lt("b", "Two"))  # a download got filed
+    run_id = await engine.run("import", {"p1"}, offline=True)
+    assert target.playlists["nd1"].track_ids == ("a", "b")
+    async with db.session() as s:
+        run = await s.get(Run, run_id)
+        assert run and run.status == "ok" and run.playlists == 1
+        p = await s.get(Playlist, "p1")
+        assert p and p.matched == 2 and p.status == "synced"
+
+
+async def test_unchanged_snapshot_is_not_reread(db: Database) -> None:
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One"), st("s2", "Two")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    await engine.run()
+    fetched: list[str] = []
+    real = source.get_playlist
+
+    async def counting(summary):  # type: ignore[no-untyped-def]
+        fetched.append(summary.source_id)
+        return await real(summary)
+
+    source.get_playlist = counting  # type: ignore[method-assign]
+    target.tracks.append(lt("b", "Two"))
+    await engine.run()  # full run, snapshot unchanged
+    assert fetched == []
+    assert target.playlists["nd1"].track_ids == ("a", "b")
+    await engine.run("manual", {"p1"})  # an explicit playlist sync always re-reads
+    assert fetched == ["p1"]
+
+
+async def test_rate_limit_sets_cooldown_and_falls_back_to_stored(db: Database) -> None:
+    from metaphora.core.http import HttpError
+
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One"), st("s2", "Two")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    await engine.run()
+
+    async def limited(summary):  # type: ignore[no-untyped-def]
+        raise HttpError("Spotify 429: slow down", 429, 7200)
+
+    source.get_playlist = limited  # type: ignore[method-assign]
+    target.tracks.append(lt("b", "Two"))
+    run_id = await engine.run("manual", {"p1"})
+    until = await engine.cooldown_until()
+    assert until is not None
+    async with db.session() as s:
+        run = await s.get(Run, run_id)
+        assert run and run.status == "ok" and run.errors == 0
+        p = await s.get(Playlist, "p1")
+        assert p and p.status == "synced" and p.matched == 2
+    assert target.playlists["nd1"].track_ids == ("a", "b")
+
+    async def forbidden() -> None:
+        raise AssertionError("must not ask the source while cooling down")
+
+    source.list_playlists = forbidden  # type: ignore[method-assign,assignment]
+    target.tracks.append(lt("c", "Three"))
+    source.playlists["p1"].tracks.append(st("s3", "Three"))
+    await engine.run()  # full run during the cooldown re-matches from stored tracks
+    assert target.playlists["nd1"].track_ids == ("a", "b")

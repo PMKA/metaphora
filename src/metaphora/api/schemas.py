@@ -40,6 +40,7 @@ class SyncInfo(BaseModel):
     current_run: int | None
     progress: SyncProgress | None
     schedule: ScheduleOut | None
+    cooldown_until: datetime | None = None
 
 
 class Status(BaseModel):
@@ -107,6 +108,7 @@ class OverrideIn(BaseModel):
 
 class SyncRequest(BaseModel):
     playlists: list[str] | None = None
+    offline: bool = False
 
 
 class DownloadRequest(BaseModel):

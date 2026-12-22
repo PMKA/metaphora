@@ -15,6 +15,7 @@ export type Status = {
     current_run: number | null;
     progress: { done: number; total: number; current: string } | null;
     schedule: Schedule | null;
+    cooldown_until: string | null;
   };
   import_enabled: boolean;
   lidarr_enabled: boolean;
@@ -262,7 +263,8 @@ export const api = {
   setEnabled: (id: string, enabled: boolean) => call<Playlist>("PATCH", `/playlists/${encodeURIComponent(id)}`, { enabled }),
   tracks: (id: string) => call<Track[]>("GET", `/playlists/${encodeURIComponent(id)}/tracks`),
   missing: () => call<Track[]>("GET", "/missing"),
-  sync: (playlists?: string[]) => call<{ started: boolean }>("POST", "/sync", { playlists: playlists ?? null }),
+  sync: (playlists?: string[], offline = false) =>
+    call<{ started: boolean }>("POST", "/sync", { playlists: playlists ?? null, offline }),
   runs: () => call<Run[]>("GET", "/runs"),
   setSchedule: (s: { mode: ScheduleMode; interval_minutes: number; times: string[] }) =>
     call<Schedule>("PUT", "/schedule", s),

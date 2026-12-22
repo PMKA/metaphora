@@ -154,6 +154,13 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
           {username}
         </button>
       </header>
+      {s?.sync.cooldown_until && (
+        <div className="notice warn">
+          Spotify is rate-limiting requests until about{" "}
+          {new Date(s.sync.cooldown_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.
+          Downloads keep working, and syncs re-match your stored playlists without asking Spotify.
+        </div>
+      )}
       {notice && (
         <div className={`notice ${notice.kind}`} onClick={() => setNotice(null)}>
           {notice.text}

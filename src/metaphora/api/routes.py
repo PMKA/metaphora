@@ -86,6 +86,7 @@ async def status(svc: Svc) -> S.Status:
             current_run=eng.current_run if eng else None,
             progress=S.SyncProgress(**eng.progress) if eng and eng.progress else None,
             schedule=await _schedule_out(svc) if svc.scheduler else None,
+            cooldown_until=await eng.cooldown_until() if eng else None,
         ),
         import_enabled=svc.importer is not None,
         lidarr_enabled=svc.lidarr is not None,
@@ -391,7 +392,8 @@ async def start_sync(svc: Svc, body: S.SyncRequest | None = None) -> dict[str, b
     if svc.engine.running:
         raise HTTPException(409, "A sync is already running.")
     only = set(body.playlists) if body and body.playlists else None
-    task: asyncio.Task[object] = asyncio.create_task(svc.run_sync("manual", only))
+    offline = bool(body and body.offline)
+    task: asyncio.Task[object] = asyncio.create_task(svc.run_sync("manual", only, offline))
     _background.add(task)
     task.add_done_callback(_background.discard)
     await asyncio.sleep(0.05)

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type DownloadJob, type DownloadSettings, type Playlist } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
-import { ago, pct, plainText } from "../lib/format";
+import { ago, friendlyError, pct, plainText } from "../lib/format";
 import { coverAccent, FALLBACK_ACCENT } from "../lib/coverColor";
 import { TrackTable } from "./TrackTable";
 
@@ -242,7 +242,7 @@ function PlaylistDetail({
               <i style={{ width: `${pct(p.matched, p.total)}%` }} />
             </div>
           )}
-          {p.error && <p className="pl-desc status-failed">{p.error}</p>}
+          {p.error && <p className="pl-desc status-failed">{friendlyError(p.error)}</p>}
           <div className="actions">
             <button className="btn quiet only-sm" onClick={onBack}>
               ← Playlists
@@ -268,7 +268,7 @@ function PlaylistDetail({
                     const { queued } = await api.downloadQueue({ playlist_ids: [p.id] });
                     await refreshJobs();
                     if (queued > 0) {
-                      setNote(`Queued ${queued} track${queued === 1 ? "" : "s"}. This playlist re-syncs when they're filed.`);
+                      setNote(`Queued ${queued} track${queued === 1 ? "" : "s"}. This playlist is re-matched when they're filed.`);
                     } else {
                       // Nothing new to fetch (already downloaded, no FLAC, or failed earlier):
                       // still re-match the playlist so tracks that were filed show up.
@@ -277,8 +277,8 @@ function PlaylistDetail({
                         counts.noFlac > 0 && `${counts.noFlac} have no FLAC on Spotify`,
                         counts.failed > 0 && `${counts.failed} failed earlier (use retry on the Downloads tab)`,
                       ].filter(Boolean);
-                      setNote(`Nothing new to download${bits.length ? ` — ${bits.join(", ")}` : ""}. Re-syncing this playlist…`);
-                      await api.sync([p.id]);
+                      setNote(`Nothing new to download${bits.length ? ` — ${bits.join(", ")}` : ""}. Re-matching this playlist…`);
+                      await api.sync([p.id], true);
                       onSync();
                     }
                   } catch (e) {

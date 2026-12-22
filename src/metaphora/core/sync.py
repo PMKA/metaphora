@@ -14,7 +14,7 @@ import html
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -24,11 +24,12 @@ from metaphora.core.models import (
     LibraryTrack,
     MatchMethod,
     MatchResult,
+    SourcePlaylist,
     SourcePlaylistSummary,
     SourceTrack,
 )
 from metaphora.core.plugins import Source, Target
-from metaphora.db.engine import Database
+from metaphora.db.engine import Database, DbKeyValueStore
 from metaphora.db.tables import Override, Playlist, PlaylistTrack, Run, Track, utcnow
 
 log = logging.getLogger(__name__)
@@ -66,6 +67,11 @@ class Counters:
     updated: int = 0
     covers: int = 0
     errors: int = 0
+    reused: int = 0  # playlists matched from stored tracks instead of re-read from the source
+
+
+DEFAULT_COOLDOWN = 30 * 60
+MAX_COOLDOWN = 12 * 3600
 
 
 def comment_for(description: str, source_name: str) -> str:
@@ -98,6 +104,7 @@ class SyncEngine:
         self.prefix = playlist_prefix
         self.matcher_config = matcher_config or MatcherConfig()
         self._lock = asyncio.Lock()
+        self._guard = DbKeyValueStore(db, prefix="guard:")
         self.current_run: int | None = None
         self.progress: dict[str, Any] = {}
 
@@ -105,7 +112,26 @@ class SyncEngine:
     def running(self) -> bool:
         return self._lock.locked()
 
-    async def run(self, trigger: str = "manual", only: set[str] | None = None) -> int:
+    async def cooldown_until(self) -> datetime | None:
+        """When the source's rate limit ends, if we are being throttled right now."""
+        raw = await self._guard.get("cooldown_until")
+        if not raw:
+            return None
+        try:
+            until = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return until if until > datetime.now(UTC) else None
+
+    async def _set_cooldown(self, retry_after: float | None) -> datetime:
+        seconds = min(retry_after if retry_after else DEFAULT_COOLDOWN, MAX_COOLDOWN)
+        until = datetime.now(UTC) + timedelta(seconds=seconds)
+        await self._guard.set("cooldown_until", until.isoformat())
+        return until
+
+    async def run(
+        self, trigger: str = "manual", only: set[str] | None = None, offline: bool = False
+    ) -> int:
         if self._lock.locked():
             raise AlreadyRunning("A sync is already running.")
         async with self._lock:
@@ -118,7 +144,7 @@ class SyncEngine:
             rlog, counts = RunLog(), Counters()
             status, error = "ok", None
             try:
-                await self._run(rlog, counts, only)
+                await self._run(rlog, counts, only, offline)
                 if counts.errors:
                     status = "partial"
             except Exception as exc:
@@ -166,30 +192,92 @@ class SyncEngine:
                     row.present = False
         return summaries
 
+    @staticmethod
+    def _summary_from_row(row: Playlist) -> SourcePlaylistSummary:
+        return SourcePlaylistSummary(
+            source_id=row.source_id,
+            name=row.name,
+            description=row.description,
+            owner=row.owner,
+            owned_by_user=row.owned_by_user,
+            track_count=row.total,
+            snapshot=row.snapshot,
+            image_url=row.image_url,
+            url=row.url,
+        )
+
     async def _stored_summaries(self, only: set[str]) -> list[SourcePlaylistSummary]:
-        """Summaries for a targeted sync, straight from the DB (no full Spotify list call)."""
+        """Summaries for a targeted sync, straight from the DB (no full source list call)."""
         async with self.db.session() as s:
             rows = (await s.scalars(select(Playlist).where(Playlist.source_id.in_(only)))).all()
-        found = {
-            row.source_id: SourcePlaylistSummary(
-                source_id=row.source_id,
-                name=row.name,
-                description=row.description,
-                owner=row.owner,
-                owned_by_user=row.owned_by_user,
-                track_count=row.total,
-                snapshot=row.snapshot,
-                image_url=row.image_url,
-                url=row.url,
-            )
-            for row in rows
-        }
+        found = {row.source_id: self._summary_from_row(row) for row in rows}
         if not only <= found.keys():
             return await self.refresh_playlists()
         return [found[sid] for sid in only if sid in found]
 
-    async def _run(self, rlog: RunLog, counts: Counters, only: set[str] | None) -> None:
-        if only is not None:
+    async def _stored_playlists(self, only: set[str] | None) -> list[SourcePlaylistSummary]:
+        """Playlists that have been synced before, from the DB only (no source requests)."""
+        async with self.db.session() as s:
+            q = select(Playlist).where(
+                Playlist.present.is_(True), Playlist.last_synced_at.is_not(None)
+            )
+            if only is not None:
+                q = q.where(Playlist.source_id.in_(only))
+            rows = (await s.scalars(q)).all()
+        return [self._summary_from_row(row) for row in rows]
+
+    async def _stored_playlist(self, summary: SourcePlaylistSummary) -> SourcePlaylist:
+        """Rebuild a playlist's ordered tracks from what the last sync stored."""
+        async with self.db.session() as s:
+            rows = (
+                await s.execute(
+                    select(Track)
+                    .join(PlaylistTrack, PlaylistTrack.track_id == Track.source_id)
+                    .where(PlaylistTrack.playlist_id == summary.source_id)
+                    .order_by(PlaylistTrack.position)
+                )
+            ).scalars()
+            tracks = [
+                SourceTrack(
+                    source_id=r.source_id,
+                    title=r.title,
+                    artists=tuple(str(a) for a in (r.artists or [])),
+                    album=r.album,
+                    duration_ms=r.duration_ms,
+                    isrc=r.isrc,
+                    track_number=r.track_number,
+                    disc_number=r.disc_number,
+                    url=r.url,
+                    album_artist=r.album_artist or "",
+                    album_date=r.album_date,
+                    album_total=r.album_total,
+                )
+                for r in rows
+            ]
+            row = await s.get(Playlist, summary.source_id)
+            skipped = row.skipped if row else 0
+        return SourcePlaylist(summary, tracks, skipped)
+
+    async def _run(
+        self, rlog: RunLog, counts: Counters, only: set[str] | None, offline: bool = False
+    ) -> None:
+        until = None if offline else await self.cooldown_until()
+        if until is not None:
+            offline = True
+            local = until.astimezone().strftime("%H:%M")
+            rlog.add(
+                "WARNING",
+                f"{self.source.name.capitalize()} is rate-limiting requests until about {local}. "
+                "Matching from stored playlists; nothing is read from it.",
+            )
+        if offline:
+            summaries = await self._stored_playlists(only)
+            rlog.add(
+                "INFO",
+                f"Re-matching {len(summaries)} stored playlist(s) against {self.target.name} "
+                f"(no {self.source.name} requests).",
+            )
+        elif only is not None:
             summaries = await self._stored_summaries(only)
             rlog.add("INFO", f"Syncing {len(summaries)} selected playlist(s).")
         else:
@@ -214,11 +302,33 @@ class SyncEngine:
             rlog.add("WARNING", "The library looks empty, so nothing can match yet.")
         matcher = Matcher(index, self.matcher_config)
         cache: dict[str, MatchResult] = {}
+        # A full run compares each playlist's snapshot with the one we stored and skips the
+        # re-read when it is unchanged; an explicit "sync this playlist" always re-reads.
+        skip_unchanged = only is None
 
         for n, summary in enumerate(todo):
             self.progress = {"done": n, "total": len(todo), "current": summary.name}
             try:
-                await self._sync_one(summary, matcher, index, overrides, cache, rlog, counts)
+                try:
+                    await self._sync_one(
+                        summary, matcher, index, overrides, cache, rlog, counts,
+                        offline=offline, skip_unchanged=skip_unchanged,
+                    )  # fmt: skip
+                except Exception as exc:
+                    if offline or getattr(exc, "status", None) != 429:
+                        raise
+                    until = await self._set_cooldown(getattr(exc, "retry_after", None))
+                    local = until.astimezone().strftime("%H:%M")
+                    rlog.add(
+                        "WARNING",
+                        f"{self.source.name.capitalize()} rate limit hit; backing off until about "
+                        f"{local}. Finishing this run from stored playlists.",
+                    )
+                    offline = True
+                    await self._sync_one(
+                        summary, matcher, index, overrides, cache, rlog, counts,
+                        offline=True, skip_unchanged=False,
+                    )  # fmt: skip
                 counts.playlists += 1
             except Exception as exc:
                 counts.errors += 1
@@ -229,6 +339,12 @@ class SyncEngine:
                     row = await s.get(Playlist, summary.source_id)
                     if row:
                         row.status, row.error = "error", msg
+        if counts.reused:
+            rlog.add(
+                "INFO",
+                f"{counts.reused} playlist(s) were matched from stored tracks "
+                f"(unchanged on {self.source.name} or rate-limited).",
+            )
 
     def _resolve(
         self,
@@ -254,8 +370,27 @@ class SyncEngine:
         cache: dict[str, MatchResult],
         rlog: RunLog,
         counts: Counters,
+        *,
+        offline: bool = False,
+        skip_unchanged: bool = False,
     ) -> None:
-        playlist = await self.source.get_playlist(summary)
+        async with self.db.session() as s:
+            prev = await s.get(Playlist, summary.source_id)
+            use_stored = prev is not None and prev.last_synced_at is not None
+            unchanged = (
+                skip_unchanged
+                and use_stored
+                and prev is not None
+                and bool(summary.snapshot)
+                and summary.snapshot == prev.snapshot
+            )
+        if offline and not use_stored:
+            return  # never synced, so there is nothing stored to match from
+        if offline or unchanged:
+            playlist = await self._stored_playlist(summary)
+            counts.reused += 1
+        else:
+            playlist = await self.source.get_playlist(summary)
         results: list[MatchResult] = []
         for t in playlist.tracks:
             if t.source_id not in cache:

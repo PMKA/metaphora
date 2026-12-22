@@ -182,6 +182,7 @@ button { font: inherit; color: inherit; }
 .notice { padding: 10px 32px; font-size: var(--f-sm); border-bottom: 1px solid var(--rule); color: var(--text-2); }
 .notice.bad { color: var(--bad); }
 .notice.ok { color: var(--ok); }
+.notice.warn { color: var(--warn); }
 
 .status-ok { color: var(--ok); }
 .status-partial { color: var(--warn); }
@@ -241,6 +242,7 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
   .pl-head .actions { gap: 8px; }
   .pl-head .actions .only-sm { order: -1; flex-basis: 100%; justify-content: flex-start; margin-left: -6px; }
   .pl-head .actions .btn:not(.quiet) { flex: 1 1 auto; justify-content: center; text-align: center; }
+  .notice { padding: 10px 16px; }
   .page { padding: 20px 16px 40px; }
   .setup { padding: 28px 16px; }
   .empty { padding: 40px 16px; }
