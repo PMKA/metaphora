@@ -187,6 +187,39 @@ class Matcher:
         best = self._pick(src, entries)
         return MatchResult(src, MatchMethod.ISRC, best.track, 100.0)
 
+    def isrc_sanity_problem(self, src: SourceTrack, track: LibraryTrack) -> str:
+        """Why an ISRC hit looks like a different recording ('' when it agrees).
+
+        ISRCs collide in practice: a wrong track can carry the source's code. An ISRC
+        hit therefore also has to agree on title, artist and version words: the same
+        artist threshold as the fuzzy matcher and the title-only similarity threshold
+        (fuzzy_min_score), which is stricter than the fuzzy matcher's composite score.
+        """
+        entry = _Entry(
+            track=track,
+            title=clean_title(track.title),
+            artists=artist_keys(track.all_artists),
+            album=fold(track.album),
+            versions=version_words(track.title),
+        )
+        src_artists = artist_keys(src.artists)
+        if src_artists and entry.artists:
+            artist_sim = max(
+                (fuzz.token_sort_ratio(a, b) for a in src_artists for b in entry.artists),
+                default=0.0,
+            )
+            if artist_sim < self.config.fuzzy_min_artist:
+                return "different artist"
+        if entry.versions != version_words(src.title):
+            return "different version"
+        src_title = clean_title(src.title)
+        title_sim = max(
+            fuzz.ratio(src_title, entry.title), fuzz.token_sort_ratio(src_title, entry.title)
+        )
+        if title_sim < self.config.fuzzy_min_score:
+            return "different title"
+        return ""
+
     def _exact(self, src: SourceTrack) -> MatchResult | None:
         title = clean_title(src.title)
         src_artists = artist_keys(src.artists)
@@ -247,13 +280,29 @@ class Matcher:
             scored.append((score, e, problem))
         scored.sort(key=lambda x: x[0], reverse=True)
 
-        candidates = tuple(
-            Candidate(e.track, round(s, 1)) for s, e, _ in scored[: cfg.candidates_kept]
-        )
+        def candidates_with_reasons(*, ambiguous: bool) -> tuple[Candidate, ...]:
+            out: list[Candidate] = []
+            for s, e, problem in scored[: cfg.candidates_kept]:
+                if problem:
+                    why = problem
+                elif ambiguous and s >= cfg.fuzzy_min_score:
+                    why = "ambiguous"
+                elif s < cfg.fuzzy_min_score:
+                    why = "score too low"
+                else:
+                    why = ""
+                out.append(Candidate(e.track, round(s, 1), why))
+            return tuple(out)
+
         good = [(s, e) for s, e, p in scored if not p and s >= cfg.fuzzy_min_score]
         if not good:
             reason = scored[0][2] if scored and scored[0][2] else "no close match"
-            return MatchResult(src, MatchMethod.NONE, candidates=candidates, reason=reason)
+            return MatchResult(
+                src,
+                MatchMethod.NONE,
+                candidates=candidates_with_reasons(ambiguous=False),
+                reason=reason,
+            )
 
         best_score, best = good[0]
         rivals = [
@@ -261,8 +310,17 @@ class Matcher:
         ]
         if rivals and best_score - rivals[0][0] < cfg.fuzzy_min_margin:
             return MatchResult(
-                src, MatchMethod.NONE, candidates=candidates, reason="two close candidates"
+                src,
+                MatchMethod.NONE,
+                candidates=candidates_with_reasons(ambiguous=True),
+                reason="two close candidates",
             )
         same = [e for s, e in good if e.title == best.title and e.artists & best.artists]
         chosen = self._pick(src, same) if len(same) > 1 else best
-        return MatchResult(src, MatchMethod.FUZZY, chosen.track, round(best_score, 1), candidates)
+        return MatchResult(
+            src,
+            MatchMethod.FUZZY,
+            chosen.track,
+            round(best_score, 1),
+            candidates_with_reasons(ambiguous=False),
+        )

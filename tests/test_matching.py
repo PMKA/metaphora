@@ -43,6 +43,23 @@ def test_isrc_wins_even_when_title_differs() -> None:
     assert r.method is MatchMethod.ISRC and r.track and r.track.target_id == "a"
 
 
+def test_isrc_sanity_problem_checks_title_artist_and_version() -> None:
+    m = Matcher(LibraryIndex([]))
+    source = src("Fake Song (feat. Guest)", "Fake Artist", "Guest", isrc="ABC123")
+    assert m.isrc_sanity_problem(source, lib("a", "Fake Song", "Fake Artist")) == ""
+    assert (
+        m.isrc_sanity_problem(source, lib("a", "Fake Song", "Other Artist")) == "different artist"
+    )
+    assert (
+        m.isrc_sanity_problem(source, lib("a", "Fake Song (Live)", "Fake Artist"))
+        == "different version"
+    )
+    assert (
+        m.isrc_sanity_problem(source, lib("a", "One Dollar Wednesdays", "Fake Artist"))
+        == "different title"
+    )
+
+
 def test_exact_match_and_album_preference() -> None:
     m = Matcher(
         LibraryIndex(

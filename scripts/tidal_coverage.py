@@ -111,6 +111,25 @@ def write_rows(path: Path, rows: list[Row], details: dict[str, Any]) -> None:
     detail_path.write_text(json.dumps(details, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _candidate_dict(track: TidalTrack) -> dict[str, Any]:
+    return {
+        "id": track.id,
+        "title": track.title,
+        "artist": track.artist,
+        "album": track.album,
+        "duration": track.duration_s,
+        "isrc": track.isrc,
+    }
+
+
+def _rejected_for(outcome: ResolveOutcome) -> list[dict[str, Any]]:
+    """Candidates refused on the way to this outcome, with the reason for each."""
+    return [
+        {**_candidate_dict(r.track), "reason": r.reason, "detail": r.detail}
+        for r in outcome.rejected
+    ]
+
+
 def detail_for(row: Row, outcome: ResolveOutcome) -> dict[str, Any]:
     spotify = {
         "title": row.title,
@@ -128,14 +147,8 @@ def detail_for(row: Row, outcome: ResolveOutcome) -> dict[str, Any]:
             "method": m.method,
             "score": m.score,
             "reason": "",
-            "tidal": {
-                "id": m.track.id,
-                "title": m.track.title,
-                "artist": m.track.artist,
-                "album": m.track.album,
-                "duration": m.track.duration_s,
-                "isrc": m.track.isrc,
-            },
+            "tidal": _candidate_dict(m.track),
+            "rejected": _rejected_for(outcome),
         }
     return {
         "spotify": spotify,
@@ -145,6 +158,7 @@ def detail_for(row: Row, outcome: ResolveOutcome) -> dict[str, Any]:
         "score": None,
         "reason": outcome.reason,
         "tidal": None,
+        "rejected": _rejected_for(outcome),
     }
 
 

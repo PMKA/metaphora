@@ -228,6 +228,199 @@ async def test_resolver_isrc_duration_mismatch_falls_through_to_no_match() -> No
     out = await TidalResolver(api).resolve(track)
     assert out.status == "no_match"
     assert "different length" in out.reason
+    assert [(r.track.id, r.reason) for r in out.rejected] == [
+        ("111", "different length"),
+        ("222", "different length"),
+    ]
+
+
+async def test_resolver_rejects_isrc_hit_with_different_title_and_falls_through() -> None:
+    # An ISRC collision: Tidal has an unrelated track under the same code.
+    track = make_track(
+        isrc="COLLIDE01", title="The Bench", artists=["Fake Artist"], duration_ms=200_000
+    )
+    api = FakeApi(
+        by_isrc={
+            "COLLIDE01": [
+                tidal_track(
+                    "3713",
+                    title="One Dollar Wednesdays",
+                    artists=("Fake Artist",),
+                    isrc="COLLIDE01",
+                    duration_s=200,
+                )
+            ]
+        },
+        default_search=[
+            tidal_track(
+                "555", title="The Bench", artists=("Fake Artist",), isrc="OTHERISRC", duration_s=200
+            )
+        ],
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert (out.match.provider_id, out.match.method) == ("555", "exact")
+    assert [(r.track.id, r.reason, r.detail) for r in out.rejected] == [
+        ("3713", "isrc_conflict", "different title")
+    ]
+    assert api.calls == ["isrc:COLLIDE01", "search:The Bench Fake Artist"]
+
+
+async def test_resolver_isrc_collision_is_never_matched_without_alternative() -> None:
+    track = make_track(
+        isrc="COLLIDE01", title="The Bench", artists=["Fake Artist"], duration_ms=200_000
+    )
+    api = FakeApi(
+        by_isrc={
+            "COLLIDE01": [
+                tidal_track(
+                    "3713",
+                    title="One Dollar Wednesdays",
+                    artists=("Fake Artist",),
+                    isrc="COLLIDE01",
+                    duration_s=200,
+                )
+            ]
+        }
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "not_found" and out.match is None
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("3713", "isrc_conflict")]
+
+
+async def test_resolver_search_cannot_reaccept_the_colliding_isrc_track() -> None:
+    track = make_track(
+        isrc="COLLIDE01", title="The Bench", artists=["Fake Artist"], duration_ms=200_000
+    )
+    colliding = tidal_track(
+        "3713",
+        title="One Dollar Wednesdays",
+        artists=("Fake Artist",),
+        isrc="COLLIDE01",
+        duration_s=200,
+    )
+    api = FakeApi(
+        by_isrc={"COLLIDE01": [colliding]},
+        default_search=[
+            colliding,
+            tidal_track(
+                "555", title="The Bench", artists=("Fake Artist",), isrc="OTHERISRC", duration_s=200
+            ),
+        ],
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert out.match.provider_id == "555"
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("3713", "isrc_conflict")]
+
+
+async def test_resolver_refuses_when_search_only_returns_the_colliding_track() -> None:
+    track = make_track(
+        isrc="COLLIDE01", title="The Bench", artists=["Fake Artist"], duration_ms=200_000
+    )
+    colliding = tidal_track(
+        "3713",
+        title="One Dollar Wednesdays",
+        artists=("Fake Artist",),
+        isrc="COLLIDE01",
+        duration_s=200,
+    )
+    api = FakeApi(by_isrc={"COLLIDE01": [colliding]}, default_search=[colliding])
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match" and out.match is None
+    assert "ISRC-conflicting" in out.reason
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("3713", "isrc_conflict")]
+
+
+@pytest.mark.parametrize(
+    ("src_title", "src_artists", "tidal_title", "tidal_artists"),
+    [
+        ("Tears (with Guest)", ("Fake Artist", "Guest"), "Tears", ("Fake Artist",)),
+        (
+            "Finesse",
+            ("Fake Artist", "Guest", "Other"),
+            "Finesse (feat. Guest, Other)",
+            ("Fake Artist", "Guest", "Other"),
+        ),
+        ("Focus (feat. Guest)", ("Fake Artist", "Guest"), "Focus", ("Fake Artist",)),
+    ],
+)
+async def test_resolver_accepts_isrc_hit_with_matching_title_variant(
+    src_title: str,
+    src_artists: tuple[str, ...],
+    tidal_title: str,
+    tidal_artists: tuple[str, ...],
+) -> None:
+    track = make_track(
+        isrc="ABC123", title=src_title, artists=list(src_artists), duration_ms=200_000
+    )
+    api = FakeApi(
+        by_isrc={
+            "ABC123": [
+                tidal_track(
+                    "111",
+                    title=tidal_title,
+                    artists=tidal_artists,
+                    isrc="ABC123",
+                    duration_s=200,
+                )
+            ]
+        }
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "matched" and out.match is not None
+    assert (out.match.provider_id, out.match.method) == ("111", "isrc")
+    assert out.rejected == ()
+
+
+async def test_resolver_rejects_isrc_hit_from_different_artist() -> None:
+    track = make_track(
+        isrc="ABC123", title="Fake Song", artists=["Fake Artist"], duration_ms=200_000
+    )
+    api = FakeApi(
+        by_isrc={
+            "ABC123": [
+                tidal_track(
+                    "111",
+                    title="Fake Song",
+                    artists=("Someone Else",),
+                    isrc="ABC123",
+                    duration_s=200,
+                )
+            ]
+        }
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert api.calls[:2] == ["isrc:ABC123", "search:Fake Song Fake Artist"]
+    assert out.status == "not_found" and out.match is None
+    assert [(r.track.id, r.reason, r.detail) for r in out.rejected] == [
+        ("111", "isrc_conflict", "different artist")
+    ]
+
+
+async def test_resolver_rejects_isrc_hit_of_different_version() -> None:
+    track = make_track(
+        isrc="ABC123", title="Fake Song", artists=["Fake Artist"], duration_ms=200_000
+    )
+    api = FakeApi(
+        by_isrc={
+            "ABC123": [
+                tidal_track(
+                    "111",
+                    title="Fake Song (Live)",
+                    artists=("Fake Artist",),
+                    isrc="ABC123",
+                    duration_s=200,
+                )
+            ]
+        }
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert api.calls[:2] == ["isrc:ABC123", "search:Fake Song Fake Artist"]
+    assert out.status == "not_found" and out.match is None
+    assert [(r.track.id, r.reason, r.detail) for r in out.rejected] == [
+        ("111", "isrc_conflict", "different version")
+    ]
 
 
 async def test_resolver_exact_hit() -> None:
@@ -293,6 +486,37 @@ async def test_resolver_refuses_ambiguous_candidates() -> None:
     )
     out = await TidalResolver(api).resolve(track)
     assert out.status == "no_match" and "two close candidates" in out.reason
+    assert [r.reason for r in out.rejected] == ["ambiguous", "ambiguous"]
+
+
+async def test_resolver_refusal_records_rejected_candidates_with_reasons() -> None:
+    track = make_track(isrc=None, title="Fake Song", artists=["Fake Artist"], duration_ms=200_000)
+    api = FakeApi(
+        default_search=[
+            tidal_track("801", title="Fake Song", artists=("Other Artist",), isrc="I1"),
+            tidal_track("802", title="Fake Song (Live)", artists=("Fake Artist",), isrc="I2"),
+        ]
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match" and out.reason in {"different artist", "different version"}
+    assert {r.track.id: (r.track.title, r.track.artist, r.reason) for r in out.rejected} == {
+        "801": ("Fake Song", "Other Artist", "different artist"),
+        "802": ("Fake Song (Live)", "Fake Artist", "different version"),
+    }
+
+
+async def test_resolver_refuses_low_score_candidates_with_reason() -> None:
+    track = make_track(
+        isrc=None, title="Colour of the Night", artists=["Fake Artist"], duration_ms=200_000
+    )
+    api = FakeApi(
+        default_search=[
+            tidal_track("803", title="Colour of the Dawn", artists=("Fake Artist",), duration_s=200)
+        ]
+    )
+    out = await TidalResolver(api).resolve(track)
+    assert out.status == "no_match"
+    assert [(r.track.id, r.reason) for r in out.rejected] == [("803", "score too low")]
 
 
 async def test_resolver_not_found_when_no_candidates() -> None:
