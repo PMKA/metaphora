@@ -4,16 +4,15 @@ import { duration } from "../lib/format";
 
 type DiscGroup = { disc: number; tracks: AlbumTrack[] };
 
-function groupByDisc(tracks: AlbumTrack[], multiDisc: boolean): DiscGroup[] {
-  if (!multiDisc) return [{ disc: 1, tracks }];
-  const groups: DiscGroup[] = [];
+function groupByDisc(tracks: AlbumTrack[]): DiscGroup[] {
+  const groups = new Map<number, AlbumTrack[]>();
   for (const t of tracks) {
     const disc = t.disc_number ?? 1;
-    const last = groups[groups.length - 1];
-    if (last && last.disc === disc) last.tracks.push(t);
-    else groups.push({ disc, tracks: [t] });
+    const list = groups.get(disc);
+    if (list) list.push(t);
+    else groups.set(disc, [t]);
   }
-  return groups;
+  return [...groups.entries()].map(([disc, items]) => ({ disc, tracks: items }));
 }
 
 function discSuffix(discs: number): string {
@@ -120,6 +119,8 @@ export function AlbumFillPanel({
   const songOnly = albumMode === "song_only";
   const k = info.missing_excluding_song;
   const missingSuffix = k === 1 ? "track" : "tracks";
+  const discGroups = groupByDisc(info.tracks);
+  const multiDisc = discGroups.length > 1;
 
   return (
     <div className="album-fill">
@@ -162,9 +163,9 @@ export function AlbumFillPanel({
         </label>
       )}
       <div className="album-tracks">
-        {groupByDisc(info.tracks, release.disc_total > 1).map((group) => (
-          <Fragment key={`${group.disc}-${group.tracks[0]?.tidal_id ?? ""}`}>
-            {release.disc_total > 1 && (
+        {discGroups.map((group) => (
+          <Fragment key={group.disc}>
+            {multiDisc && (
               <div className="album-disc">
                 Disc {group.disc} · {group.tracks.length} track
                 {group.tracks.length === 1 ? "" : "s"}

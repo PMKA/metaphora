@@ -473,10 +473,9 @@ def _album_from_v1(
     total = len(tracks) or meta_total
     if total:
         tracks = [replace(t, album_total=total) for t in tracks]
-    discs = max(
-        (t.disc_number for t in tracks if isinstance(t.disc_number, int) and t.disc_number > 0),
-        default=0,
-    )
+    disc_numbers = {
+        t.disc_number for t in tracks if isinstance(t.disc_number, int) and t.disc_number > 0
+    }
     return TidalAlbum(
         id=str(data.get("id") or ""),
         title=str(data.get("title") or ""),
@@ -486,7 +485,7 @@ def _album_from_v1(
         track_total=total,
         cover_id=cover_id,
         tracks=tuple(tracks),
-        disc_total=discs or meta_discs or (1 if tracks else 0),
+        disc_total=len(disc_numbers) or meta_discs or (1 if tracks else 0),
     )
 
 

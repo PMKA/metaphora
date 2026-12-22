@@ -383,6 +383,29 @@ async def test_api_album_falls_back_to_metadata_counts_when_items_unavailable(
     assert album.disc_total == 2
 
 
+async def test_api_album_disc_total_counts_distinct_discs(tmp_path: Path) -> None:
+    """A gap in volumeNumber does not invent discs: discs 1 and 3 are two discs."""
+    write_auth(tmp_path / "tiddl")
+    auth = TidalAuth(tmp_path / "tiddl")
+    items = [
+        v1_album_item(721, title="One", trackNumber=1, volumeNumber=1),
+        v1_album_item(722, title="Two", trackNumber=1, volumeNumber=3),
+    ]
+    async with httpx.AsyncClient() as http:
+        api = TidalApi(auth, http)
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{API_V1}/albums/777").mock(
+                return_value=httpx.Response(200, json=v1_album(777, tracks=2, volumes=3))
+            )
+            mock.get(f"{API_V1}/albums/777/items").mock(
+                return_value=httpx.Response(200, json=v1_album_items_page(items))
+            )
+            album = await api.album("777")
+    assert album is not None
+    assert album.track_total == 2
+    assert album.disc_total == 2
+
+
 async def test_api_album_returns_none_when_album_is_missing(tmp_path: Path) -> None:
     write_auth(tmp_path / "tiddl")
     auth = TidalAuth(tmp_path / "tiddl")
