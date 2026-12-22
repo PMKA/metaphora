@@ -130,6 +130,7 @@ export type DownloadSettings = {
   workers: number;
   max_auto: number;
   gap_seconds: number;
+  paused_until: string | null;
 };
 
 export type AuthState = {

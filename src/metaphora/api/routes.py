@@ -568,6 +568,7 @@ async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
         workers=await dl.current_workers() if dl else svc.settings.download_workers,
         max_auto=await dl.current_auto_limit() if dl else svc.settings.download_auto_limit,
         gap_seconds=svc.settings.download_gap_seconds,
+        paused_until=await dl.paused_until() if dl else None,
     )
 
 

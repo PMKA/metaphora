@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import select
@@ -34,6 +35,12 @@ _BITRATE_RE = re.compile(r"(\d+)\s*bit/s", re.IGNORECASE)
 def _parse_bitrate(line: str) -> int | None:
     match = _BITRATE_RE.search(line)
     return int(match.group(1)) if match else None
+
+
+def is_rate_limit_error(detail: str) -> bool:
+    """The binary's message when Spotify throttles the account's streaming requests."""
+    text = detail.lower()
+    return "rate limiting this account" in text or ("rate limit" in text and "spotify" in text)
 
 
 def is_no_flac_error(quality: str, detail: str) -> bool:
@@ -115,6 +122,13 @@ class Downloader:
         if not self.enabled:
             return
         self._stop.clear()
+        # Jobs left "running" by a restart never finished; put them back in the queue.
+        async with self.db.session() as s:
+            stuck = (await s.scalars(select(Download).where(Download.status == "running"))).all()
+            for row in stuck:
+                row.status, row.error, row.updated_at = "queued", "Interrupted by restart", utcnow()
+                row.started_at = None
+                row.bytes_done = row.bytes_total_est = row.bitrate = None
         self._tasks = [
             asyncio.create_task(self._worker(i), name=f"downloads-{i}")
             for i in range(self.MAX_WORKERS)
@@ -198,6 +212,37 @@ class Downloader:
         cap = await self.current_auto_limit()
         return await self.enqueue(list(rows), limit=cap if cap > 0 else None)
 
+    DEFAULT_PAUSE = 15 * 60
+    MAX_PAUSE = 6 * 3600
+
+    async def paused_until(self) -> datetime | None:
+        """When downloads resume, if Spotify is throttling the account's streaming requests."""
+        from metaphora.db.engine import DbKeyValueStore
+
+        raw = await DbKeyValueStore(self.db, prefix="dl:").get("paused_until")
+        if not raw:
+            return None
+        try:
+            until = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return until if until > datetime.now(UTC) else None
+
+    async def _pause(self) -> datetime:
+        """Back off after a throttle: 15 min the first time, doubling on repeats (max 6 h)."""
+        from metaphora.db.engine import DbKeyValueStore
+
+        store = DbKeyValueStore(self.db, prefix="dl:")
+        try:
+            streak = int(await store.get("pause_streak") or 0)
+        except ValueError:
+            streak = 0
+        seconds = min(self.DEFAULT_PAUSE * (2**streak), self.MAX_PAUSE)
+        until = datetime.now(UTC) + timedelta(seconds=seconds)
+        await store.set("paused_until", until.isoformat())
+        await store.set("pause_streak", str(streak + 1))
+        return until
+
     async def current_workers(self) -> int:
         from metaphora.db.engine import DbKeyValueStore
 
@@ -272,6 +317,9 @@ class Downloader:
         while not self._stop.is_set():
             if index >= await self.current_workers():
                 await asyncio.sleep(0.5)
+                continue
+            if await self.paused_until() is not None:
+                await asyncio.sleep(5)
                 continue
             job = await self._next_job()
             if job is None:
@@ -387,6 +435,14 @@ class Downloader:
                     error="No FLAC on Spotify (only lower quality is offered)",
                 )
                 return
+            if any(is_rate_limit_error(line) for line in [detail, *lines]):
+                until = await self._pause()
+                log.warning(
+                    "Spotify is throttling downloads; pausing the queue until %s",
+                    until.astimezone().strftime("%H:%M"),
+                )
+                await self._requeue(job, "Paused: Spotify is throttling downloads; will retry.")
+                return
             await self._finish(job, "failed", error=detail)
             return
         newest = self._find_output(job)
@@ -456,6 +512,15 @@ class Downloader:
         self._claimed_files.add(picked.name)
         return picked
 
+    async def _requeue(self, job: Download, note: str) -> None:
+        async with self.db.session() as s:
+            row = await s.get(Download, job.source_id)
+            if row is None:
+                return
+            row.status, row.error, row.updated_at = "queued", note, utcnow()
+            row.started_at = None
+            row.bytes_done = row.bytes_total_est = row.bitrate = None
+
     async def _finish(
         self,
         job: Download,
@@ -476,4 +541,8 @@ class Downloader:
                 if row.bytes_total_est is None:
                     row.bytes_total_est = bytes_done
             row.updated_at = utcnow()
+        if status == "done":
+            from metaphora.db.engine import DbKeyValueStore
+
+            await DbKeyValueStore(self.db, prefix="dl:").set("pause_streak", None)
         log.info("Download %s: %s %s", job.title, status, error or file_name or "")

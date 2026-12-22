@@ -143,6 +143,7 @@ class DownloadSettingsOut(BaseModel):
     workers: int
     max_auto: int
     gap_seconds: float
+    paused_until: datetime | None = None
 
 
 class DownloadSettingsIn(BaseModel):

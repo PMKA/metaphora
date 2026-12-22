@@ -104,6 +104,8 @@ function Progress({ job }: { job: DownloadJob }) {
 
 export function DownloadsView() {
   const jobs = useAsync(api.downloads, [], 2000);
+  const dlSettings = useAsync(api.downloadSettings, [], 10000);
+  const pausedUntil = dlSettings.data?.paused_until ?? null;
   const list = jobs.data ?? [];
   const active = list.filter((j) => j.status === "queued" || j.status === "running").length;
 
@@ -129,6 +131,12 @@ export function DownloadsView() {
               </>
             )}
           </p>
+          {pausedUntil && (
+            <p className="status-partial">
+              Spotify is throttling downloads. The queue is paused and resumes about{" "}
+              {new Date(pausedUntil).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}; nothing is lost.
+            </p>
+          )}
           {jobs.error && !jobs.data && <p className="status-failed">{jobs.error}</p>}
           <table className="tbl">
             <thead>

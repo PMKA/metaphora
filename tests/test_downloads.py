@@ -324,3 +324,13 @@ def test_default_bin_path_in_non_editable_install(tmp_path: Path) -> None:
     binary = bin_dir / BIN_NAME
     binary.write_bytes(b"x")
     assert default_bin_path(packaged, tmp_path / "app" / ".venv") == binary
+
+
+def test_rate_limit_error_detection() -> None:
+    from metaphora.acquire.download import is_rate_limit_error
+
+    assert is_rate_limit_error(
+        "Spotify is rate limiting this account; wait and run the command again, "
+        "completed files are kept"
+    )
+    assert not is_rate_limit_error("this track does not offer the requested format (flac)")
