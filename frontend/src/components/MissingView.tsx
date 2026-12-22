@@ -253,7 +253,12 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     setBusy(true);
     setNote(null);
     try {
-      const { queued } = await api.downloadQueue({ track_ids: filtered.map((t) => t.id) });
+      // Bulk "Download all missing" queues songs only; whole-album fill is a
+      // deliberate choice (the selection bar's "Queue songs + albums").
+      const { queued } = await api.downloadQueue({
+        track_ids: filtered.map((t) => t.id),
+        include_albums: false,
+      });
       jobs.reload();
       if (queued > 0) {
         setNote(`Queued ${queued} track${queued === 1 ? "" : "s"}. Watch them on the Downloads tab.`);

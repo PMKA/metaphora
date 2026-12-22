@@ -359,6 +359,7 @@ class AlbumGroupOut(BaseModel):
     done: int = 0
     failed: int = 0
     refused: int = 0
+    skipped: int = 0
     cancelled_jobs: int = 0
     to_fetch: int = 0
     fetched: int = 0

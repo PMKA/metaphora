@@ -343,6 +343,94 @@ async def test_album_skips_track_already_queued_under_another_job(
         await fetcher.close()
 
 
+async def test_isrc_less_song_copy_is_not_queued_twice(db: Database, tmp_path: Path) -> None:
+    api, studio, _comp = releases_api()
+    dl, fetcher, _settings = await _album_env(db, tmp_path, api=api)
+    # same title/artist/length as studio-0 but no ISRC on either side
+    song = song_track("t1", isrc="")
+    song.isrc = None
+    song.duration_ms = 0
+    no_isrc_album = tidal_album(
+        "studio",
+        "Celebrity",
+        "Fake Artist",
+        year="2001",
+        tracks=[
+            tidal_track(
+                "studio-0",
+                title="Fake Song",
+                artists=("Fake Artist",),
+                album="Celebrity",
+                album_id="studio",
+                duration_s=0,
+                isrc="",
+                track_number=1,
+            ),
+            studio.tracks[1],
+        ],
+        track_total=2,
+    )
+    no_isrc_album = tidal_album(
+        "studio",
+        "Celebrity",
+        "Fake Artist",
+        year="2001",
+        tracks=[
+            tidal_track(
+                "studio-0",
+                title="Fake Song",
+                artists=("Fake Artist",),
+                album="Celebrity",
+                album_id="studio",
+                duration_s=0,
+                isrc=None,
+                track_number=1,
+            ),
+            studio.tracks[1],
+        ],
+        track_total=2,
+    )
+    async with db.session() as s:
+        s.add(song)
+    try:
+        outcomes = await dl.enqueue_albums(
+            [AlbumSelection(album=no_isrc_album, song=song, matched=None)]
+        )
+        assert outcomes[0].queued == 1  # only Song 1; Fake Song is the queued song itself
+        async with db.session() as s:
+            rows = list((await s.scalars(select_group_downloads(outcomes[0].group_id))).all())
+        assert [r.source_id for r in rows] == ["tidal:studio-1"]
+    finally:
+        await fetcher.close()
+
+
+async def test_album_group_keeps_library_count_when_reused(db: Database, tmp_path: Path) -> None:
+    api, studio, _comp = releases_api()
+    dl, fetcher, _settings = await _album_env(db, tmp_path, api=api, library_titles={"Song 1"})
+    song = song_track("t1")
+    async with db.session() as s:
+        s.add(song)
+    try:
+        first = await dl.enqueue_albums(
+            [AlbumSelection(album=studio, song=song, matched=studio.tracks[0])]
+        )
+        lib_map: dict[str, bool] = {}
+
+        async def library_has(track: Track) -> bool:
+            return lib_map.get(track.title, False)
+
+        dl.library_has = library_has
+        second = await dl.enqueue_albums(
+            [AlbumSelection(album=studio, song=song, matched=studio.tracks[0])]
+        )
+        assert second[0].group_id == first[0].group_id
+        async with db.session() as s:
+            group = await s.get(AlbumGroup, first[0].group_id)
+            assert group is not None and group.in_library == 1
+    finally:
+        await fetcher.close()
+
+
 async def test_album_group_pause_and_cancel_stop_remaining_jobs_only(
     db: Database, tmp_path: Path
 ) -> None:
@@ -374,6 +462,15 @@ async def test_album_group_pause_and_cancel_stop_remaining_jobs_only(
         assert by_status[running.source_id] == "running"
         assert sorted(by_status.values()).count("cancelled") == 2
         assert await dl._next_job() is None  # nothing queued left to claim
+        # a running job that would requeue (Tidal session pause) stays cancelled
+        await dl._requeue(running, "Paused: Tidal session needs attention")
+        async with db.session() as s:
+            again = await s.get(Download, (running.source_id, running.source))
+            assert again is not None and again.status == "cancelled"
+        # resuming a cancelled group does not resurrect it
+        resumed = await dl.resume_album_group(group_id)
+        assert resumed is not None and resumed.cancelled is True
+        assert await dl._next_job() is None
     finally:
         await fetcher.close()
 
@@ -589,6 +686,19 @@ def test_api_album_info_settings_queue_and_group_controls(tmp_path: Path) -> Non
             q2["album_tracks_queued"] == 0
             and len(client.get("/api/downloads/album-groups").json()) == 1
         )
+        # a skipped child counts as fetched, so progress can reach 100%
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "UPDATE downloads SET status = 'skipped' WHERE source_id = ("
+                "SELECT source_id FROM downloads WHERE album_group_id = ? LIMIT 1)",
+                (g["id"],),
+            )
+            con.commit()
+        finally:
+            con.close()
+        g2 = client.get("/api/downloads/album-groups").json()[0]
+        assert g2["skipped"] == 1 and g2["fetched"] == 1 and g2["to_fetch"] == 3
         # pause -> paused, cancel -> cancelled and remaining jobs stopped
         paused = client.post(f"/api/downloads/album-groups/{g['id']}/pause", headers=headers)
         assert paused.status_code == 200 and paused.json()["status"] == "paused"
@@ -597,9 +707,10 @@ def test_api_album_info_settings_queue_and_group_controls(tmp_path: Path) -> Non
         cancelled = client.post(f"/api/downloads/album-groups/{g['id']}/cancel", headers=headers)
         assert cancelled.status_code == 200
         cb = cancelled.json()
-        assert cb["status"] == "cancelled" and cb["cancelled_jobs"] == 3 and cb["queued"] == 0
+        assert cb["status"] == "cancelled" and cb["cancelled_jobs"] == 2 and cb["queued"] == 0
         jobs = client.get("/api/downloads").json()
-        assert all(j["status"] == "cancelled" for j in jobs if j["album_group_id"] == g["id"])
+        statuses = {j["status"] for j in jobs if j["album_group_id"] == g["id"]}
+        assert statuses == {"cancelled", "skipped"}
 
 
 def test_api_album_not_available_without_tidal(tmp_path: Path) -> None:

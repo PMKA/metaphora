@@ -124,14 +124,15 @@ export function TrackTable({
                     </div>
                     <div className="row-actions">
                       {extraAction?.(t)}
-                      <details
-                        className="menu"
-                        open={openMenu === t.id}
-                        onToggle={(e) =>
-                          setOpenMenu(e.currentTarget.open ? t.id : openMenu === t.id ? null : openMenu)
-                        }
-                      >
-                        <summary>More</summary>
+                      <details className="menu" open={openMenu === t.id}>
+                        <summary
+                          onClick={(e) => {
+                            e.preventDefault();
+                            setOpenMenu(openMenu === t.id ? null : t.id);
+                          }}
+                        >
+                          More
+                        </summary>
                         <div className="menu-panel">
                           {t.links.length > 0 && <div className="menu-label">Buy or rip</div>}
                           {t.links.map((l) => (

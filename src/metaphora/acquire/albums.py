@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from metaphora.acquire.tidal import TidalAlbum, TidalTrack
-from metaphora.core.matching import clean_title
+from metaphora.core.matching import artist_keys, clean_title
 from metaphora.db.tables import Track
 
 ALBUM_MODES = ("song_only", "ask", "whole_album")
@@ -103,7 +103,7 @@ def estimate_minutes(tracks: int, hourly_cap: int) -> float | None:
 LibraryPresence = Callable[[TidalTrack, str, str], Awaitable[bool]]
 
 
-def _same_recording(song: Track | None, matched: TidalTrack | None, cand: TidalTrack) -> bool:
+def same_recording(song: Track | None, matched: TidalTrack | None, cand: TidalTrack) -> bool:
     """True when ``cand`` is the copy the song's own job will download."""
     if matched is not None and cand.id == matched.id:
         return True
@@ -115,7 +115,18 @@ def _same_recording(song: Track | None, matched: TidalTrack | None, cand: TidalT
         if song.duration_ms is not None and cand.duration_s is not None:
             return abs(cand.duration_s - song.duration_ms / 1000.0) <= 5.0
         return True
-    return False
+    # No usable ISRC on one side: fall back to the same title, artist and length
+    # (the album copy of the same recording, e.g. studio vs compilation release).
+    song_artists = artist_keys([str(a) for a in (song.artists or []) if a])
+    cand_names = [*cand.artists, cand.album_artist] if cand.album_artist else list(cand.artists)
+    cand_artists = artist_keys(cand_names)
+    if not song_artists or not (song_artists & cand_artists):
+        return False
+    if clean_title(song.title) != clean_title(cand.title):
+        return False
+    if song.duration_ms is None or cand.duration_s is None:
+        return True
+    return abs(cand.duration_s - song.duration_ms / 1000.0) <= 5.0
 
 
 @dataclass(slots=True)
@@ -207,7 +218,7 @@ async def compute_album_info(
                 track=cand,
                 in_library=present,
                 missing=not present,
-                is_song=_same_recording(track, matched, cand),
+                is_song=same_recording(track, matched, cand),
             )
         )
     info.tracks = statuses

@@ -330,6 +330,7 @@ function AlbumGroupRow({
     group.queued > 0 && `${group.queued} queued`,
     group.failed > 0 && `${group.failed} failed`,
     group.refused > 0 && `${group.refused} refused`,
+    group.skipped > 0 && `${group.skipped} already in library`,
     group.cancelled_jobs > 0 && `${group.cancelled_jobs} cancelled`,
   ].filter(Boolean);
   const badge =

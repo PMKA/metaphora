@@ -125,7 +125,8 @@ export function AutoCard() {
                 if (value !== st.max_per_run) void save({ max_per_run: value });
               }}
             />{" "}
-            tracks per sync (0 = no per-run cap; Tidal's {st.hourly_cap}/h cap still applies)
+            new songs per sync (0 = no per-run cap; album tracks added by the “Always whole
+            album” rule are extra, and Tidal's {st.hourly_cap}/h cap still applies)
           </label>
           {error && <p className="callout bad">{error}</p>}
 

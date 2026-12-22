@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import secrets
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from urllib.parse import parse_qs, urlparse
 
@@ -656,9 +657,10 @@ async def _album_groups_out(svc: Services, groups: list[AlbumGroup]) -> list[S.A
                 done=counts["done"],
                 failed=counts["failed"],
                 refused=counts["refused"],
+                skipped=counts["skipped"],
                 cancelled_jobs=counts["cancelled"],
                 to_fetch=to_fetch,
-                fetched=counts["done"],
+                fetched=counts["done"] + counts["skipped"],
                 created_at=group.created_at,
                 updated_at=group.updated_at,
             )
@@ -1737,13 +1739,44 @@ async def resume_downloads(body: S.ResumeIn, svc: Svc) -> S.PauseOut:
 async def _auto_status(svc: Services) -> S.AutoStatusOut:
     dl = svc.downloader
     s = svc.settings
-    enabled = await dl.auto_enabled() if dl else s.download_auto
-    paused = await dl.auto_paused() if dl else False
-    follow = await dl.auto_follow_enabled() if dl else False
-    since = await dl.auto_since() if dl else None
-    max_run = await dl.current_auto_limit() if dl else s.download_auto_limit
-    album_mode = await dl.current_album_mode() if dl else "ask"
-    raw_last = await dl.auto_last() if dl else None
+    store = _dl_kv(svc)
+    if dl is not None:
+        enabled = await dl.auto_enabled()
+        paused = await dl.auto_paused()
+        follow = await dl.auto_follow_enabled()
+        since = await dl.auto_since()
+        max_run = await dl.current_auto_limit()
+        album_mode = await dl.current_album_mode()
+        raw_last = await dl.auto_last()
+    else:
+        stored_auto = await store.get("auto")
+        enabled = (stored_auto == "1") if stored_auto is not None else s.download_auto
+        paused = await store.get("auto_paused") == "1"
+        follow = await store.get("auto_follow") == "1"
+        since_raw = await store.get("auto_since")
+        try:
+            since = datetime.fromisoformat(since_raw) if since_raw else None
+        except ValueError:
+            since = None
+        if since is not None and since.tzinfo is None:
+            since = since.replace(tzinfo=UTC)
+        try:
+            max_run = (
+                max(0, int(await store.get("auto_limit")))
+                if await store.get("auto_limit") is not None
+                else s.download_auto_limit
+            )
+        except ValueError:
+            max_run = s.download_auto_limit
+        album_mode = await store.get("album_mode") or "ask"
+        raw_last = None
+        last_raw = await store.get("auto_last")
+        if last_raw:
+            try:
+                loaded = json.loads(last_raw)
+                raw_last = loaded if isinstance(loaded, dict) else None
+            except ValueError:
+                raw_last = None
     last_run: S.AutoLastRunOut | None = None
     if raw_last:
         at: datetime | None = None
@@ -1828,17 +1861,40 @@ async def auto_status(svc: Svc) -> S.AutoStatusOut:
     return await _auto_status(svc)
 
 
+def _dl_kv(svc: Services) -> Any:
+    from metaphora.db.engine import DbKeyValueStore
+
+    return DbKeyValueStore(svc.db, prefix="dl:")
+
+
 @router.put("/auto", response_model=S.AutoStatusOut)
 async def put_auto(body: S.AutoSettingsIn, svc: Svc) -> S.AutoStatusOut:
-    dl = _downloader(svc)
+    dl = svc.downloader
+    store = _dl_kv(svc)
     if body.enabled is not None:
-        await dl.set_auto(body.enabled)
+        if dl is not None:
+            await dl.set_auto(body.enabled)
+        else:
+            if body.enabled:
+                was_on = await store.get("auto") == "1" or svc.settings.download_auto
+                if not was_on or await store.get("auto_since") is None:
+                    await store.set("auto_since", utcnow().isoformat())
+            await store.set("auto", "1" if body.enabled else "0")
     if body.paused is not None:
-        await dl.set_auto_paused(body.paused)
+        if dl is not None:
+            await dl.set_auto_paused(body.paused)
+        else:
+            await store.set("auto_paused", "1" if body.paused else "0")
     if body.follow_new_playlists is not None:
-        await dl.set_auto_follow(body.follow_new_playlists)
+        if dl is not None:
+            await dl.set_auto_follow(body.follow_new_playlists)
+        else:
+            await store.set("auto_follow", "1" if body.follow_new_playlists else "0")
     if body.max_per_run is not None:
-        await dl.set_auto_limit(body.max_per_run)
+        if dl is not None:
+            await dl.set_auto_limit(body.max_per_run)
+        else:
+            await store.set("auto_limit", str(max(0, body.max_per_run)))
     return await _auto_status(svc)
 
 

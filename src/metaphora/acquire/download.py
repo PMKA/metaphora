@@ -31,7 +31,7 @@ from metaphora.acquire.albums import (
     AlbumQueueOutcome,
     AlbumSelection,
     choose_default_release,
-    exclude_for,
+    same_recording,
 )
 from metaphora.acquire.resolve_store import record_from_outcome, upsert_record
 from metaphora.acquire.sources import (
@@ -735,9 +735,8 @@ class Downloader:
                 )
             ).all()
         )
+        paused_candidate: AlbumGroup | None = None
         for group in groups:
-            if group.paused:
-                return group
             active = await session.scalar(
                 select(func.count())
                 .select_from(Download)
@@ -748,7 +747,9 @@ class Downloader:
             )
             if active:
                 return group
-        return None
+            if group.paused and paused_candidate is None:
+                paused_candidate = group
+        return paused_candidate
 
     async def enqueue_albums(
         self,
@@ -785,7 +786,6 @@ class Downloader:
                 year=album.year,
                 track_total=len(album.tracks) or album.track_total,
             )
-            excl_ids, excl_isrcs = exclude_for(selection)
             async with self.db.session() as s:
                 group = await self._active_album_group(s, album.id)
                 existing_group = group is not None
@@ -793,10 +793,7 @@ class Downloader:
                 for tt in album.tracks:
                     if not tt.id or tt.atmos_only:
                         continue
-                    if tt.id in excl_ids:
-                        continue
-                    cand_isrc = (tt.isrc or "").strip().upper()
-                    if cand_isrc and cand_isrc in excl_isrcs:
+                    if same_recording(selection.song, selection.matched, tt):
                         continue
                     child_id = f"tidal:{tt.id}"
                     if group is not None and await s.scalar(
@@ -864,7 +861,7 @@ class Downloader:
                     group.artist = album.artist or group.artist
                     group.year = album.year or group.year
                     group.track_total = out.track_total or group.track_total
-                    group.in_library = out.in_library
+                    group.in_library = max(group.in_library, out.in_library)
                     group.updated_at = now
                 out.group_id = group.id
                 out.existing_group = existing_group
@@ -933,7 +930,6 @@ class Downloader:
             if group is None:
                 return None
             group.paused = False
-            group.cancelled = False
             group.updated_at = utcnow()
         self.wake()
         return group
@@ -1024,6 +1020,13 @@ class Downloader:
         if since is None:
             since = utcnow()
             await store.set("auto_since", since.isoformat())
+            baseline: dict[str, Any] = {
+                "at": since.isoformat(),
+                "queued": 0,
+                "albums": 0,
+                "album_tracks": 0,
+            }
+            await store.set("auto_last", json.dumps(baseline))
             return {"queued": 0, "albums": 0, "album_tracks": 0, "skipped": "no baseline"}
         async with self.db.session() as s:
             rows = (
@@ -1927,6 +1930,12 @@ class Downloader:
             row = await s.get(Download, (job.source_id, job.source))
             if row is None:
                 return
+            if row.album_group_id is not None:
+                group = await s.get(AlbumGroup, row.album_group_id)
+                if group is not None and group.cancelled:
+                    row.status, row.error, row.updated_at = "cancelled", "Album cancelled", utcnow()
+                    row.started_at = None
+                    return
             row.status, row.error, row.updated_at = "queued", note, utcnow()
             row.started_at = None
             row.bytes_done = row.bytes_total_est = row.bitrate = None

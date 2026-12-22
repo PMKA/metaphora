@@ -231,6 +231,7 @@ export type AlbumGroup = {
   done: number;
   failed: number;
   refused: number;
+  skipped: number;
   cancelled_jobs: number;
   to_fetch: number;
   fetched: number;

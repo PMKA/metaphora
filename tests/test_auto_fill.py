@@ -44,6 +44,14 @@ async def test_auto_is_off_by_default_and_fetches_nothing(db: Database, tmp_path
     assert result["queued"] == 0 and result.get("skipped") == "off"
     async with db.session() as s:
         assert (await s.scalars(select_downloads())).all() == []
+    # enabled without a baseline: first call sets the baseline and records a run
+    from metaphora.db.engine import DbKeyValueStore
+
+    await DbKeyValueStore(db, prefix="dl:").set("auto", "1")
+    baseline = await dl.auto_fetch()
+    assert baseline.get("skipped") == "no baseline" and baseline["queued"] == 0
+    last = await dl.auto_last()
+    assert last is not None and last["queued"] == 0 and last["at"]
 
 
 def select_downloads():  # type: ignore[no-untyped-def]
@@ -240,6 +248,33 @@ async def test_auto_album_rule_queues_the_whole_album(db: Database, tmp_path: Pa
         assert result2["queued"] == 1 and result2["album_tracks"] == 0
     finally:
         await fetcher.close()
+
+
+async def test_auto_settings_work_without_downloader(tmp_path: Path) -> None:
+    from tests.test_api import make_app
+
+    with make_app(tmp_path) as client:
+        csrf = str(setup_and_login(client)["csrf_token"])
+        headers = {"X-CSRF-Token": csrf}
+        assert client.get("/api/auto").json()["enabled"] is False
+        r = client.put(
+            "/api/auto",
+            json={"enabled": True, "follow_new_playlists": True, "max_per_run": 5},
+            headers=headers,
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["enabled"] is True and body["since"] is not None
+        assert body["follow_new_playlists"] is True and body["max_per_run"] == 5
+        db_path = tmp_path / "metaphora.db"
+        _db(
+            str(db_path),
+            "INSERT INTO playlists (source_id, name, description, owner, owned_by_user, "
+            "enabled, present, total, matched, skipped, status, auto_followed) "
+            "VALUES ('p1', 'Mix', '', 'me', 1, 1, 1, 3, 0, 0, 'synced', 1)",
+        )
+        r = client.post("/api/auto/playlists/p1/unfollow", headers=headers)
+        assert r.status_code == 200 and r.json()["auto_followed_playlists"] == []
 
 
 async def test_auto_follow_off_and_on_with_unfollow(tmp_path: Path) -> None:
