@@ -438,6 +438,7 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .dl-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin: 4px 0 12px; }
 .dl-live { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 10px; }
 .dl-pause { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.dl-partial { margin: 0; }
 .dl-strip {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px;
   font-size: var(--f-sm); color: var(--text-2); font-variant-numeric: tabular-nums;

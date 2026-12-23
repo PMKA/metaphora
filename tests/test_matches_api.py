@@ -552,3 +552,36 @@ def test_queue_downloads_reports_no_source_ready_when_not_paused(tmp_path: Path)
         assert body["queued"] == 0
         assert body["reason"] == "no_source_ready"
         assert body["paused_until"] is None and body["paused_sources"] == []
+
+
+def test_queue_downloads_keeps_fallback_when_one_source_is_paused(tmp_path: Path) -> None:
+    tiddl = tmp_path / "tiddl"
+    write_auth(tiddl, token="TOKEN-API-3", user_id="55", country="NZ")
+    script = write_script(tmp_path / "tiddl-bin", "sleep 5\n")
+    with make_app(
+        tmp_path,
+        tiddl_path=tiddl,
+        tiddl_bin=script,
+        download_bin=tmp_path / "missing-spotify-bin",
+        inbox_dir=tmp_path / "inbox",
+        library_dir=tmp_path / "library",
+        download_gap_seconds=0,
+        tidal_gap_seconds=0,
+    ) as client:
+        csrf = str(setup_and_login(client)["csrf_token"])
+        headers = {"X-CSRF-Token": csrf}
+        db_path = tmp_path / "metaphora.db"
+        _insert_track(db_path, "q4")
+        paused = client.post(
+            "/api/downloads/pause", json={"source": "tidal", "minutes": 60}, headers=headers
+        )
+        assert paused.status_code == 200, paused.text
+        res = client.post("/api/downloads", json={"track_ids": ["q4"]}, headers=headers)
+        assert res.status_code == 202, res.text
+        body = res.json()
+        # Spotify is still an eligible fallback, so nothing is reported as paused.
+        assert body["queued"] == 1, body
+        assert body["reason"] == ""
+        assert body["paused_until"] is None and body["paused_sources"] == []
+        jobs = client.get("/api/downloads").json()
+        assert [(j["id"], j["source"]) for j in jobs] == [("q4", "spotify")]

@@ -2,33 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { api, type AlbumPlan, type DownloadJob, type Track } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { clockTime, etaText } from "../lib/format";
+import { queueNothingNote, type QueueNote } from "../lib/queue";
 import { AlbumFillPanel } from "./AlbumFill";
 import { TrackTable } from "./TrackTable";
 import { State } from "./State";
 import { CandidateList, SourceSelect, sourceSelectionText } from "./SourcePick";
 
-type Note = { text: string; resume?: boolean };
-
-type QueueResult = {
-  queued: number;
-  reason?: string;
-  paused_until?: string | null;
-  paused_sources?: string[];
-};
-
-// Text for a queue request that added nothing: name the pause or the missing ready source.
-function queueNothingNote(res: QueueResult): Note {
-  if (res.reason === "paused") {
-    return {
-      text: `Downloads are paused${res.paused_until ? ` until ${clockTime(res.paused_until)}` : ""} — nothing was queued.`,
-      resume: true,
-    };
-  }
-  if (res.reason === "no_source_ready") {
-    return { text: "No download source is ready — nothing was queued." };
-  }
-  return { text: "Nothing new to queue." };
-}
+type Note = QueueNote;
 
 export function MissingView({ lidarr }: { lidarr: boolean }) {
   const missing = useAsync(api.missing, []);
@@ -139,16 +119,18 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const dlHealthy = dlActiveSources.some((s) => s.ready);
   const hasFilter = playlistFilter !== "all" || query.trim() !== "" || reviewOnly;
   const prog = progress.data;
-  const pausedLabels = prog
-    ? [
-        prog.tidal_paused_until ? "Tidal" : null,
-        prog.spotify_paused_until ? "Spotify" : null,
-      ].filter((name): name is string => name !== null)
-    : dlActiveSources
-        .filter((s) => s.paused_until && new Date(s.paused_until).getTime() > Date.now())
-        .map((s) => s.label);
-  const pausedNow = prog ? prog.paused : !!settings.data?.paused_until;
-  const pausedUntil = prog?.paused_until ?? settings.data?.paused_until ?? null;
+  // Only claim downloads are paused when every source the download order can use is paused;
+  // a paused provider with a usable fallback still queues.
+  const pausedActive = dlActiveSources.filter(
+    (s) => s.paused_until !== null && new Date(s.paused_until).getTime() > Date.now(),
+  );
+  const pausedLabels = pausedActive.map((s) => s.label);
+  const pausedUntilMs = Math.max(
+    0,
+    ...pausedActive.map((s) => (s.paused_until ? new Date(s.paused_until).getTime() : 0)),
+  );
+  const pausedUntil = pausedUntilMs > 0 ? new Date(pausedUntilMs).toISOString() : null;
+  const pausedNow = dlActiveSources.length > 0 && pausedActive.length === dlActiveSources.length;
 
   const resumeDownloads = async () => {
     setResumeBusy(true);
@@ -202,7 +184,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       return;
     }
     try {
-      await api.downloadQueue({
+      const res = await api.downloadQueue({
         track_ids: [t.id],
         source,
         retry,
@@ -210,6 +192,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       });
       jobs.reload();
       progress.reload();
+      if (res.queued === 0 && res.reason) setNote(queueNothingNote(res));
     } catch (e) {
       noteText(e instanceof Error ? e.message : String(e));
     }
@@ -409,7 +392,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
               </p>
             </div>
           </header>
-          {dlEnabled && (pausedNow || (prog && prog.total > 0)) && (
+          {dlEnabled && (pausedActive.length > 0 || (prog && prog.total > 0)) && (
             <div className="dl-live">
               {pausedNow && (
                 <p className="callout warn dl-pause">
@@ -424,6 +407,13 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                   >
                     {resumeBusy ? "Resuming…" : "Resume downloads"}
                   </button>
+                </p>
+              )}
+              {!pausedNow && pausedActive.length > 0 && (
+                <p className="t-sub dl-partial">
+                  {pausedLabels.join(" and ")} paused
+                  {pausedUntil ? ` until ${clockTime(pausedUntil)}` : ""} — other sources are
+                  still tried.
                 </p>
               )}
               {prog && prog.total > 0 && (
