@@ -281,6 +281,7 @@ class AlbumReleaseOut(BaseModel):
     artist: str = ""
     year: str | None = None
     track_total: int = 0
+    disc_total: int = 0
     is_compilation: bool = False
     is_single: bool = False
     is_matched: bool = False

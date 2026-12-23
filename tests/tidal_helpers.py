@@ -203,6 +203,7 @@ def tidal_album(
     year: str | None = "2020",
     tracks: list[TidalTrack] | None = None,
     track_total: int | None = None,
+    disc_total: int = 1,
 ) -> TidalAlbum:
     items = list(tracks or [])
     return TidalAlbum(
@@ -213,6 +214,7 @@ def tidal_album(
         year=year,
         track_total=track_total if track_total is not None else len(items),
         tracks=tuple(items),
+        disc_total=disc_total,
     )
 
 

@@ -1,6 +1,23 @@
-import { useEffect, useState } from "react";
-import { api, type AlbumInfo, type Track } from "../lib/api";
+import { Fragment, useEffect, useState } from "react";
+import { api, type AlbumInfo, type AlbumTrack, type Track } from "../lib/api";
 import { duration } from "../lib/format";
+
+type DiscGroup = { disc: number; tracks: AlbumTrack[] };
+
+function groupByDisc(tracks: AlbumTrack[]): DiscGroup[] {
+  const groups = new Map<number, AlbumTrack[]>();
+  for (const t of tracks) {
+    const disc = t.disc_number ?? 1;
+    const list = groups.get(disc);
+    if (list) list.push(t);
+    else groups.set(disc, [t]);
+  }
+  return [...groups.entries()].map(([disc, items]) => ({ disc, tracks: items }));
+}
+
+function discSuffix(discs: number): string {
+  return discs > 1 ? ` · ${discs} discs` : "";
+}
 
 function mbText(mb: number): string {
   if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
@@ -102,6 +119,8 @@ export function AlbumFillPanel({
   const songOnly = albumMode === "song_only";
   const k = info.missing_excluding_song;
   const missingSuffix = k === 1 ? "track" : "tracks";
+  const discGroups = groupByDisc(info.tracks);
+  const multiDisc = discGroups.length > 1;
 
   return (
     <div className="album-fill">
@@ -111,7 +130,8 @@ export function AlbumFillPanel({
           {release.artist} — {release.title}
         </b>
         {release.year ? ` (${release.year})` : ""} · {release.track_total} track
-        {release.track_total === 1 ? "" : "s"} · {info.in_library} of {release.track_total}{" "}
+        {release.track_total === 1 ? "" : "s"}
+        {discSuffix(release.disc_total)} · {info.in_library} of {release.track_total}{" "}
         already in your library
         {release.is_compilation ? " · compilation" : ""}
         {release.is_single ? " · single" : ""}
@@ -133,6 +153,7 @@ export function AlbumFillPanel({
                 {r.title}
                 {r.year ? ` (${r.year})` : ""} · {r.track_total} track
                 {r.track_total === 1 ? "" : "s"}
+                {discSuffix(r.disc_total)}
                 {r.is_compilation ? " · compilation" : ""}
                 {r.is_single ? " · single" : ""}
                 {r.is_matched ? " · matched" : ""}
@@ -142,18 +163,28 @@ export function AlbumFillPanel({
         </label>
       )}
       <div className="album-tracks">
-        {info.tracks.map((t) => (
-          <div key={t.tidal_id} className={`album-track${t.in_library ? " in" : ""}`}>
-            <span className="album-pos">{t.track_number ?? "–"}</span>
-            <span className="album-title">
-              {t.title}
-              {t.is_song ? " · this song" : ""}
-            </span>
-            <span className="dim">{duration((t.duration_s ?? 0) * 1000)}</span>
-            <span className={t.in_library ? "badge ok" : "badge muted"}>
-              {t.in_library ? "in library" : t.is_song ? "queued" : "missing"}
-            </span>
-          </div>
+        {discGroups.map((group) => (
+          <Fragment key={group.disc}>
+            {multiDisc && (
+              <div className="album-disc">
+                Disc {group.disc} · {group.tracks.length} track
+                {group.tracks.length === 1 ? "" : "s"}
+              </div>
+            )}
+            {group.tracks.map((t) => (
+              <div key={t.tidal_id} className={`album-track${t.in_library ? " in" : ""}`}>
+                <span className="album-pos">{t.track_number ?? "–"}</span>
+                <span className="album-title">
+                  {t.title}
+                  {t.is_song ? " · this song" : ""}
+                </span>
+                <span className="dim">{duration((t.duration_s ?? 0) * 1000)}</span>
+                <span className={t.in_library ? "badge ok" : "badge muted"}>
+                  {t.in_library ? "in library" : t.is_song ? "queued" : "missing"}
+                </span>
+              </div>
+            ))}
+          </Fragment>
         ))}
       </div>
       {info.album_queued && (

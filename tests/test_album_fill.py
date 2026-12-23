@@ -637,6 +637,7 @@ def test_api_album_info_settings_queue_and_group_controls(tmp_path: Path) -> Non
         assert body["release"]["album_id"] == "studio"
         assert body["release"]["title"] == "Celebrity"
         assert body["release"]["year"] == "2001" and body["release"]["track_total"] == 4
+        assert body["release"]["disc_total"] == 1
         assert body["missing_excluding_song"] == 3
         assert body["est_mb"] == 72.0
         assert body["est_minutes"] == 1.8
@@ -711,6 +712,53 @@ def test_api_album_info_settings_queue_and_group_controls(tmp_path: Path) -> Non
         jobs = client.get("/api/downloads").json()
         statuses = {j["status"] for j in jobs if j["album_group_id"] == g["id"]}
         assert statuses == {"cancelled", "skipped"}
+
+
+def test_api_album_info_reports_real_track_and_disc_counts(tmp_path: Path) -> None:
+    """The panel gets the item-list total and disc count, not only metadata counts."""
+    album = tidal_album(
+        "double",
+        "Double Album",
+        "Fake Artist",
+        year="2002",
+        disc_total=2,
+        tracks=[
+            tidal_track(
+                f"double-{disc}-{num}",
+                title="Fake Song" if (disc, num) == (1, 1) else f"Disc {disc} Song {num}",
+                artists=("Fake Artist",),
+                album="Double Album",
+                album_id="double",
+                duration_s=0,
+                isrc="ALBstudio-0" if (disc, num) == (1, 1) else f"DBL-{disc}-{num}",
+                track_number=num,
+                disc_number=disc,
+                album_date="2002-01-01",
+                album_total=4,
+            )
+            for disc in (1, 2)
+            for num in (1, 2)
+        ],
+        track_total=4,
+    )
+    api = FakeApi(default_search=list(album.tracks), albums={"double": album})
+    client, fake = _sql_app(tmp_path, api)
+    with client:
+        csrf = str(setup_and_login(client)["csrf_token"])
+        headers = {"X-CSRF-Token": csrf}
+        svc = client.app.state.services
+        svc.tidal.resolver = TidalResolver(fake)
+        svc.tidal.api = fake
+        _insert_track(tmp_path / "metaphora.db", "t1")
+        r = client.post("/api/downloads/album/info", json={"track_id": "t1"}, headers=headers)
+        assert r.status_code == 200, r.text
+        body = r.json()
+    rel = body["release"]
+    assert rel["album_id"] == "double"
+    assert rel["track_total"] == 4 and rel["disc_total"] == 2
+    assert [t["disc_number"] for t in body["tracks"]] == [1, 1, 2, 2]
+    assert [t["track_number"] for t in body["tracks"]] == [1, 2, 1, 2]
+    assert {r["disc_total"] for r in body["releases"]} == {2}
 
 
 def test_api_album_not_available_without_tidal(tmp_path: Path) -> None:

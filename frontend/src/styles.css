@@ -779,6 +779,10 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 36px 0; }
 .album-track { display: flex; align-items: center; gap: 8px; font-size: var(--f-xs); }
 .album-track.in { opacity: 0.7; }
 .album-pos { width: 18px; text-align: right; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.album-disc {
+  margin-top: 4px; padding-bottom: 1px; border-bottom: 1px solid var(--rule);
+  font-size: var(--f-xs); font-weight: 600; color: var(--text-3);
+}
 .album-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .album-check { font-size: var(--f-sm); display: flex; align-items: center; gap: 4px; }
 .album-cost { font-size: var(--f-xs); }

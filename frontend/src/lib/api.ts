@@ -169,6 +169,7 @@ export type AlbumRelease = {
   artist: string;
   year: string | null;
   track_total: number;
+  disc_total: number;
   is_compilation: boolean;
   is_single: boolean;
   is_matched: boolean;
