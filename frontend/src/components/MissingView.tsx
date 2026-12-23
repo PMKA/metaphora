@@ -29,6 +29,8 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
   const [bulkPlan, setBulkPlan] = useState<AlbumPlan | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [queuing, setQueuing] = useState<{ done: number; total: number } | null>(null);
+  const onQueuing = (done: number, total: number) => setQueuing({ done, total });
   const [note, setNote] = useState<Note | null>(null);
   const noteText = (text: string | null) => setNote(text ? { text } : null);
   // A bulk queue request can outlive the browser's patience while the server keeps
@@ -229,7 +231,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     setNote(null);
     setBulkPlan(null);
     try {
-      const res = await api.downloadQueue({ track_ids: selectedIds, include_albums: false });
+      const res = await api.downloadQueue({ track_ids: selectedIds, include_albums: false }, onQueuing);
       jobs.reload();
       progress.reload();
       setSelected(new Set());
@@ -242,6 +244,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       setNote(queueErrorNote(e));
     } finally {
       setBulkBusy(false);
+      setQueuing(null);
     }
   };
 
@@ -263,7 +266,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     setBulkBusy(true);
     setNote(null);
     try {
-      const res = await api.downloadQueue({ track_ids: selectedIds, include_albums: true });
+      const res = await api.downloadQueue({ track_ids: selectedIds, include_albums: true }, onQueuing);
       jobs.reload();
       progress.reload();
       setBulkPlan(null);
@@ -285,6 +288,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       setNote(queueErrorNote(e));
     } finally {
       setBulkBusy(false);
+      setQueuing(null);
     }
   };
 
@@ -311,10 +315,13 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     try {
       // Bulk "Download all missing" queues songs only; whole-album fill is a
       // deliberate choice (the selection bar's "Queue songs + albums").
-      const res = await api.downloadQueue({
-        track_ids: filtered.map((t) => t.id),
-        include_albums: false,
-      });
+      const res = await api.downloadQueue(
+        {
+          track_ids: filtered.map((t) => t.id),
+          include_albums: false,
+        },
+        onQueuing,
+      );
       jobs.reload();
       progress.reload();
       if (res.queued > 0) {
@@ -356,6 +363,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       setNote(queueErrorNote(e));
     } finally {
       setBusy(false);
+      setQueuing(null);
     }
   };
 
@@ -460,7 +468,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                 disabled={busy || filtered.length === 0}
                 onClick={downloadAll}
               >
-                {busy ? "Queuing…" : hasFilter ? `Download ${filtered.length} filtered` : "Download all missing"}
+                {busy ? (queuing && queuing.total > 0 ? `Queuing ${queuing.done} of ${queuing.total}…` : "Queuing…") : hasFilter ? `Download ${filtered.length} filtered` : "Download all missing"}
               </button>
               <label className="faint dl-opt">
                 <input
@@ -491,6 +499,11 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
           {dlEnabled && selectedIds.length > 0 && (
             <div className="select-bar panel" aria-label="Bulk actions">
               <b>{selectedIds.length} selected</b>
+              {bulkBusy && queuing && queuing.total > 0 && (
+                <span className="faint">
+                  Queuing {queuing.done} of {queuing.total}…
+                </span>
+              )}
               <button
                 type="button"
                 className="btn sm"

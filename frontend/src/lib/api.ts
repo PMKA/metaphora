@@ -534,6 +534,29 @@ export function setCsrfToken(token: string | null) {
   csrfToken = token;
 }
 
+export interface DownloadQueueResult {
+  queued: number;
+  album_tracks_queued?: number;
+  albums_queued?: number;
+  album_tracks_in_library?: number;
+  // "" when the queue was usable; "paused" or "no_source_ready" when nothing could be tried.
+  reason?: string;
+  paused_until?: string | null;
+  paused_sources?: string[];
+  job_id?: string | null;
+  total?: number;
+}
+
+export interface EnqueueStatus {
+  job_id: string;
+  status: "running" | "done" | "failed";
+  total: number;
+  processed: number;
+  queued: number;
+  error: string;
+  result: DownloadQueueResult | null;
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -636,25 +659,40 @@ export const api = {
   spotifyDisconnect: () => call<void>("POST", "/auth/spotify/disconnect"),
   lidarrWant: (artist: string, album: string) => call<{ message: string }>("POST", "/lidarr/want", { artist, album }),
   downloads: () => call<DownloadJob[]>("GET", "/downloads"),
-  downloadQueue: (body: {
-    track_ids?: string[];
-    playlist_ids?: string[];
-    quality?: string;
-    retry?: boolean;
-    source?: string;
-    include_albums?: boolean;
-    album_id?: string;
-  }) =>
-    call<{
-      queued: number;
-      album_tracks_queued?: number;
-      albums_queued?: number;
-      album_tracks_in_library?: number;
-      // "" when the queue was usable; "paused" or "no_source_ready" when nothing could be tried.
-      reason?: string;
-      paused_until?: string | null;
-      paused_sources?: string[];
-    }>("POST", "/downloads", body),
+  // Big lists are queued in the background (the POST answers at once with a job id);
+  // poll it here so callers still get the final counts, with optional progress.
+  downloadQueue: async (
+    body: {
+      track_ids?: string[];
+      playlist_ids?: string[];
+      quality?: string;
+      retry?: boolean;
+      source?: string;
+      include_albums?: boolean;
+      album_id?: string;
+    },
+    onProgress?: (processed: number, total: number) => void,
+  ): Promise<DownloadQueueResult> => {
+    const first = await call<DownloadQueueResult>("POST", "/downloads", body);
+    if (!first.job_id) return first;
+    onProgress?.(0, first.total ?? 0);
+    let blips = 0;
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 1000));
+      let st: EnqueueStatus;
+      try {
+        st = await call<EnqueueStatus>("GET", `/downloads/enqueue/${first.job_id}`);
+      } catch (e) {
+        // A proxy blip (502/504/network) must not read as a failed queue run.
+        if (e instanceof ApiError && e.status >= 400 && e.status < 500) throw e;
+        if (++blips > 30) throw e;
+        continue;
+      }
+      onProgress?.(st.processed, st.total);
+      if (st.status === "failed") throw new ApiError(500, st.error || "Queuing failed");
+      if (st.status === "done" && st.result) return st.result;
+    }
+  },
   albumInfo: (track_id: string, album_id?: string) =>
     call<AlbumInfo>("POST", "/downloads/album/info", { track_id, album_id: album_id ?? null }),
   albumPlan: (track_ids: string[]) =>

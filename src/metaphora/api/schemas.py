@@ -353,6 +353,23 @@ class DownloadQueueOut(BaseModel):
     reason: str = ""
     paused_until: datetime | None = None
     paused_sources: list[str] = []
+    # Set when the list was big enough to queue in the background (HTTP 202): the
+    # counts above are then zero; poll GET /api/downloads/enqueue/{job_id}.
+    job_id: str | None = None
+    total: int = 0
+
+
+class EnqueueJobOut(BaseModel):
+    """Progress of a background bulk enqueue."""
+
+    job_id: str
+    status: Literal["running", "done", "failed"]
+    total: int
+    processed: int = 0
+    queued: int = 0
+    error: str = ""
+    # Filled when status == "done": the same fields POST /api/downloads returns inline.
+    result: DownloadQueueOut | None = None
 
 
 class AlbumGroupOut(BaseModel):
