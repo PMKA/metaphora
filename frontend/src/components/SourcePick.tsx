@@ -1,4 +1,5 @@
 import type { DownloadSettings, SourceInfo } from "../lib/api";
+import { clockTime } from "../lib/format";
 
 function orderedSources(settings: DownloadSettings | undefined): SourceInfo[] {
   return [...(settings?.source_list ?? [])].sort((a, b) => a.order - b.order);
@@ -26,8 +27,22 @@ export function sourceSelectionText(
   }
   const target = autoTarget(settings);
   if (target) return `Auto · ${target.label}${unresolved ? " (on download)" : ""}`;
-  const enabled = sources.some((s) => s.enabled);
-  return enabled ? "Auto (no source ready)" : "Auto (no source enabled)";
+  const mode = settings?.mode ?? "fallback";
+  const enabled = sources.filter((s) => s.enabled);
+  if (enabled.length === 0) return "Auto (no source enabled)";
+  // Every source the Download order may use is paused: name the provider and the time.
+  const active = mode === "single" ? enabled.slice(0, 1) : enabled;
+  const paused = active.filter(
+    (s) => s.paused_until && new Date(s.paused_until).getTime() > Date.now(),
+  );
+  if (paused.length > 0 && paused.length === active.length) {
+    if (paused.length === 1) {
+      return `Auto (${paused[0].label} paused until ${clockTime(paused[0].paused_until)})`;
+    }
+    const latest = Math.max(...paused.map((s) => new Date(s.paused_until as string).getTime()));
+    return `Auto (paused until ${clockTime(new Date(latest).toISOString())})`;
+  }
+  return "Auto (no source ready)";
 }
 
 export type Candidate = {
@@ -102,11 +117,12 @@ export function SourceSelect({
   const sources = orderedSources(settings);
   const mode = settings?.mode ?? "fallback";
   const autoText = sourceSelectionText(settings, "auto", unresolved);
+  const currentText = sourceSelectionText(settings, value, unresolved);
   return (
     <select
       className="field source-pick"
-      aria-label={`${label} — ${sourceSelectionText(settings, value, unresolved)}`}
-      title="Source for this download (Auto follows Download order)"
+      aria-label={`${label} — ${currentText}`}
+      title={`Source for this download: ${currentText} (Auto follows Download order)`}
       value={value}
       onChange={(e) => onChange(e.target.value)}
     >
@@ -115,6 +131,7 @@ export function SourceSelect({
         let why = "";
         if (!s.enabled) why = "disabled";
         else if (mode === "single" && !s.allowed) why = "not used in single-source mode";
+        else if (s.paused_until) why = `paused until ${clockTime(s.paused_until)}`;
         else if (!s.ready) why = s.detail || s.state;
         return (
           <option key={s.name} value={s.name} disabled={why !== ""}>

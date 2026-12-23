@@ -642,6 +642,10 @@ export const api = {
       album_tracks_queued?: number;
       albums_queued?: number;
       album_tracks_in_library?: number;
+      // "" when the queue was usable; "paused" or "no_source_ready" when nothing could be tried.
+      reason?: string;
+      paused_until?: string | null;
+      paused_sources?: string[];
     }>("POST", "/downloads", body),
   albumInfo: (track_id: string, album_id?: string) =>
     call<AlbumInfo>("POST", "/downloads/album/info", { track_id, album_id: album_id ?? null }),

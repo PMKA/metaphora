@@ -25,6 +25,21 @@ export function when(iso: string | null | undefined): string {
   return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+// HH:MM in the browser's local time (a pause deadline, a rate-limit window).
+export function clockTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+export function etaText(hours: number | null | undefined): string {
+  if (hours == null) return "—";
+  if (hours < 1) return `${Math.round(hours * 60)} min`;
+  const whole = Math.floor(hours);
+  const minutes = Math.round((hours - whole) * 60);
+  if (whole < 48) return `${whole} h ${String(minutes).padStart(2, "0")} m`;
+  return `${Math.floor(hours)} h`;
+}
+
 // Spotify descriptions carry HTML entities and links; show them as plain text only.
 export function plainText(html: string): string {
   return new DOMParser().parseFromString(html, "text/html").body.textContent ?? "";

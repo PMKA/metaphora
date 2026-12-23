@@ -828,8 +828,26 @@ async def preview_downloads(body: S.DownloadPreviewIn, svc: Svc) -> list[S.Downl
     return out
 
 
+async def _queue_block(svc: Services) -> tuple[str, datetime | None, list[str]]:
+    """Why no download source can be tried right now; empty reason when one is eligible."""
+    dl = svc.downloader
+    if dl is None or await dl.eligible_sources():
+        return "", None, []
+    active = await dl.enabled_sources()
+    if await dl.source_mode() == "single":
+        active = active[:1]
+    paused: dict[str, datetime] = {}
+    for name in active:
+        until = await dl.paused_until(name)
+        if until is not None:
+            paused[name] = until
+    if not active or len(paused) != len(active):
+        return "no_source_ready", None, []
+    return "paused", max(paused.values()), list(paused)
+
+
 @router.post("/downloads", status_code=202)
-async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
+async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> S.DownloadQueueOut:
     dl = _downloader(svc)
     ids: list[str] = list(body.track_ids or [])
     if body.playlist_ids:
@@ -863,12 +881,7 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
                 .all()
             )
     if not ids:
-        return {
-            "queued": 0,
-            "album_tracks_queued": 0,
-            "albums_queued": 0,
-            "album_tracks_in_library": 0,
-        }
+        return S.DownloadQueueOut(queued=0)
     if body.source and not body.retry:
         problem = await _pinned_source_error(svc, body.source)
         if problem:
@@ -906,12 +919,20 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> dict[str, int]:
             album_tracks_queued = sum(o.queued for o in outcomes)
             albums_queued = len([o for o in outcomes if o.queued > 0])
             album_in_library = sum(o.skipped_library for o in outcomes)
-    return {
-        "queued": queued,
-        "album_tracks_queued": album_tracks_queued,
-        "albums_queued": albums_queued,
-        "album_tracks_in_library": album_in_library,
-    }
+    reason: str = ""
+    paused_until: datetime | None = None
+    paused_sources: list[str] = []
+    if queued == 0 and album_tracks_queued == 0 and not body.retry:
+        reason, paused_until, paused_sources = await _queue_block(svc)
+    return S.DownloadQueueOut(
+        queued=queued,
+        album_tracks_queued=album_tracks_queued,
+        albums_queued=albums_queued,
+        album_tracks_in_library=album_in_library,
+        reason=reason,
+        paused_until=paused_until,
+        paused_sources=paused_sources,
+    )
 
 
 @router.post("/downloads/album/info", response_model=S.AlbumInfoOut)

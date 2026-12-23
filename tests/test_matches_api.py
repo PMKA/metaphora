@@ -472,3 +472,83 @@ def test_download_progress_counts_rate_eta_size_and_pause(tmp_path: Path) -> Non
         rb = resumed.json()
         assert rb["tidal_paused_until"] is None and rb["spotify_paused_until"] is None
         assert client.get("/api/downloads/progress").json()["paused"] is False
+
+
+def test_queue_downloads_reports_pause_reason(tmp_path: Path) -> None:
+    with _app(tmp_path, tiddl_body="sleep 5\n") as client:
+        csrf = str(setup_and_login(client)["csrf_token"])
+        headers = {"X-CSRF-Token": csrf}
+        db_path = tmp_path / "metaphora.db"
+        _insert_track(db_path, "q1", title="Paused Song")
+        single = client.put("/api/downloads/settings", json={"mode": "single"}, headers=headers)
+        assert single.status_code == 200, single.text
+        assert single.json()["source_list"][0]["name"] == "tidal"
+        paused = client.post(
+            "/api/downloads/pause", json={"source": "tidal", "minutes": 60}, headers=headers
+        )
+        assert paused.status_code == 200, paused.text
+        until = paused.json()["tidal_paused_until"]
+        assert until is not None
+
+        res = client.post("/api/downloads", json={"track_ids": ["q1"]}, headers=headers)
+        assert res.status_code == 202, res.text
+        body = res.json()
+        assert body["queued"] == 0
+        assert body["reason"] == "paused"
+        assert body["paused_until"] == until
+        assert body["paused_sources"] == ["tidal"]
+        assert client.get("/api/downloads").json() == []
+
+        # Once the source is usable again the pause reason is gone.
+        resumed = client.post("/api/downloads/resume", json={"source": "tidal"}, headers=headers)
+        assert resumed.status_code == 200, resumed.text
+        again = client.post("/api/downloads", json={"track_ids": ["q1"]}, headers=headers)
+        assert again.status_code == 202, again.text
+        b2 = again.json()
+        assert b2["queued"] == 1 and b2["reason"] == ""
+        assert b2["paused_until"] is None and b2["paused_sources"] == []
+
+        # Nothing new to queue while a source is ready: no pause/no-source reason.
+        dup = client.post("/api/downloads", json={"track_ids": ["q1"]}, headers=headers)
+        assert dup.status_code == 202, dup.text
+        assert dup.json()["queued"] == 0 and dup.json()["reason"] == ""
+
+
+def test_queue_downloads_reports_every_paused_source(tmp_path: Path) -> None:
+    with _app(tmp_path, tiddl_body="sleep 5\n") as client:
+        csrf = str(setup_and_login(client)["csrf_token"])
+        headers = {"X-CSRF-Token": csrf}
+        db_path = tmp_path / "metaphora.db"
+        _insert_track(db_path, "q2")
+        paused = client.post(
+            "/api/downloads/pause", json={"source": "all", "minutes": 30}, headers=headers
+        )
+        assert paused.status_code == 200, paused.text
+        pb = paused.json()
+        res = client.post("/api/downloads", json={"track_ids": ["q2"]}, headers=headers)
+        assert res.status_code == 202, res.text
+        body = res.json()
+        assert body["queued"] == 0 and body["reason"] == "paused"
+        assert body["paused_sources"] == ["tidal", "spotify"]
+        assert body["paused_until"] == max(pb["tidal_paused_until"], pb["spotify_paused_until"])
+
+
+def test_queue_downloads_reports_no_source_ready_when_not_paused(tmp_path: Path) -> None:
+    with make_app(
+        tmp_path,
+        tiddl_path=tmp_path / "missing-tiddl",
+        tiddl_bin=tmp_path / "missing-tiddl-bin",
+        spotify_download_enabled=False,
+        inbox_dir=tmp_path / "inbox",
+        library_dir=tmp_path / "library",
+    ) as client:
+        csrf = str(setup_and_login(client)["csrf_token"])
+        headers = {"X-CSRF-Token": csrf}
+        db_path = tmp_path / "metaphora.db"
+        _insert_track(db_path, "q3")
+        res = client.post("/api/downloads", json={"track_ids": ["q3"]}, headers=headers)
+        assert res.status_code == 202, res.text
+        body = res.json()
+        assert body["queued"] == 0
+        assert body["reason"] == "no_source_ready"
+        assert body["paused_until"] is None and body["paused_sources"] == []

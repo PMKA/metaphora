@@ -1,18 +1,44 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type AlbumPlan, type DownloadJob, type Track } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
+import { clockTime, etaText } from "../lib/format";
 import { AlbumFillPanel } from "./AlbumFill";
 import { TrackTable } from "./TrackTable";
 import { State } from "./State";
 import { CandidateList, SourceSelect, sourceSelectionText } from "./SourcePick";
 
+type Note = { text: string; resume?: boolean };
+
+type QueueResult = {
+  queued: number;
+  reason?: string;
+  paused_until?: string | null;
+  paused_sources?: string[];
+};
+
+// Text for a queue request that added nothing: name the pause or the missing ready source.
+function queueNothingNote(res: QueueResult): Note {
+  if (res.reason === "paused") {
+    return {
+      text: `Downloads are paused${res.paused_until ? ` until ${clockTime(res.paused_until)}` : ""} — nothing was queued.`,
+      resume: true,
+    };
+  }
+  if (res.reason === "no_source_ready") {
+    return { text: "No download source is ready — nothing was queued." };
+  }
+  return { text: "Nothing new to queue." };
+}
+
 export function MissingView({ lidarr }: { lidarr: boolean }) {
   const missing = useAsync(api.missing, []);
-  const settings = useAsync(api.downloadSettings, []);
-  const jobs = useAsync(api.downloads, []);
+  const settings = useAsync(api.downloadSettings, [], 10000);
+  const jobs = useAsync(api.downloads, [], 3000);
+  const progress = useAsync(api.downloadProgress, [], 3000);
   const [sort, setSort] = useState<"artist" | "title" | "playlists">("artist");
   const [sent, setSent] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const [resumeBusy, setResumeBusy] = useState(false);
   const initialParams = new URLSearchParams(location.hash.split("?")[1] ?? "");
   const [playlistFilter, setPlaylistFilter] = useState(initialParams.get("playlist") ?? "all");
   const [query, setQuery] = useState(initialParams.get("q") ?? "");
@@ -23,6 +49,8 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
   const [bulkPlan, setBulkPlan] = useState<AlbumPlan | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [note, setNote] = useState<Note | null>(null);
+  const noteText = (text: string | null) => setNote(text ? { text } : null);
   const pickOf = (id: string) => picked[id] ?? "auto";
   const chosenSource = (id: string) => {
     const value = pickOf(id);
@@ -110,6 +138,32 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const dlNotReady = dlActiveSources.filter((s) => !s.ready);
   const dlHealthy = dlActiveSources.some((s) => s.ready);
   const hasFilter = playlistFilter !== "all" || query.trim() !== "" || reviewOnly;
+  const prog = progress.data;
+  const pausedLabels = prog
+    ? [
+        prog.tidal_paused_until ? "Tidal" : null,
+        prog.spotify_paused_until ? "Spotify" : null,
+      ].filter((name): name is string => name !== null)
+    : dlActiveSources
+        .filter((s) => s.paused_until && new Date(s.paused_until).getTime() > Date.now())
+        .map((s) => s.label);
+  const pausedNow = prog ? prog.paused : !!settings.data?.paused_until;
+  const pausedUntil = prog?.paused_until ?? settings.data?.paused_until ?? null;
+
+  const resumeDownloads = async () => {
+    setResumeBusy(true);
+    try {
+      await api.resumeDownloads("all");
+      noteText(null);
+      progress.reload();
+      settings.reload();
+      jobs.reload();
+    } catch (e) {
+      noteText(`Could not resume downloads: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setResumeBusy(false);
+    }
+  };
 
   const chooseCandidate = async (trackId: string, providerId: string | null) => {
     setCandidateBusy(true);
@@ -121,7 +175,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       );
       jobs.reload();
     } catch (e) {
-      setNote(e instanceof Error ? e.message : String(e));
+      noteText(e instanceof Error ? e.message : String(e));
     } finally {
       setCandidateBusy(false);
     }
@@ -155,8 +209,9 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
         include_albums: !retry && albumMode === "whole_album",
       });
       jobs.reload();
+      progress.reload();
     } catch (e) {
-      setNote(e instanceof Error ? e.message : String(e));
+      noteText(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -185,10 +240,15 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     try {
       const res = await api.downloadQueue({ track_ids: selectedIds, include_albums: false });
       jobs.reload();
+      progress.reload();
       setSelected(new Set());
-      setNote(`Queued ${res.queued} song${res.queued === 1 ? "" : "s"}.`);
+      setNote(
+        res.queued > 0
+          ? { text: `Queued ${res.queued} song${res.queued === 1 ? "" : "s"}.` }
+          : queueNothingNote(res),
+      );
     } catch (e) {
-      setNote(e instanceof Error ? e.message : String(e));
+      noteText(e instanceof Error ? e.message : String(e));
     } finally {
       setBulkBusy(false);
     }
@@ -201,7 +261,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     try {
       setBulkPlan(await api.albumPlan(selectedIds));
     } catch (e) {
-      setNote(e instanceof Error ? e.message : String(e));
+      noteText(e instanceof Error ? e.message : String(e));
     } finally {
       setBulkBusy(false);
     }
@@ -214,18 +274,24 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     try {
       const res = await api.downloadQueue({ track_ids: selectedIds, include_albums: true });
       jobs.reload();
+      progress.reload();
       setBulkPlan(null);
       setSelected(new Set());
       const extra = res.album_tracks_queued ?? 0;
       const albums = res.albums_queued ?? 0;
       setNote(
-        `Queued ${res.queued} song${res.queued === 1 ? "" : "s"}` +
-          (extra > 0
-            ? ` + ${extra} album track${extra === 1 ? "" : "s"} from ${albums} album${albums === 1 ? "" : "s"}.`
-            : " (no extra album tracks were needed)."),
+        res.queued === 0 && extra === 0 && res.reason
+          ? queueNothingNote(res)
+          : {
+              text:
+                `Queued ${res.queued} song${res.queued === 1 ? "" : "s"}` +
+                (extra > 0
+                  ? ` + ${extra} album track${extra === 1 ? "" : "s"} from ${albums} album${albums === 1 ? "" : "s"}.`
+                  : " (no extra album tracks were needed)."),
+            },
       );
     } catch (e) {
-      setNote(e instanceof Error ? e.message : String(e));
+      noteText(e instanceof Error ? e.message : String(e));
     } finally {
       setBulkBusy(false);
     }
@@ -247,7 +313,6 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     }
   };
 
-  const [note, setNote] = useState<string | null>(null);
   const downloadAll = async () => {
     if (filtered.length === 0) return;
     setBusy(true);
@@ -255,31 +320,51 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
     try {
       // Bulk "Download all missing" queues songs only; whole-album fill is a
       // deliberate choice (the selection bar's "Queue songs + albums").
-      const { queued } = await api.downloadQueue({
+      const res = await api.downloadQueue({
         track_ids: filtered.map((t) => t.id),
         include_albums: false,
       });
       jobs.reload();
-      if (queued > 0) {
-        setNote(`Queued ${queued} track${queued === 1 ? "" : "s"}. Watch them on the Downloads tab.`);
-      } else {
-        const tally = { done: 0, noFlac: 0, refused: 0, active: 0 };
-        for (const t of filtered) {
-          const st = jobById.get(t.id)?.status;
-          if (st === "done") tally.done += 1;
-          else if (st === "no_flac") tally.noFlac += 1;
-          else if (st === "not_found" || st === "no_match") tally.refused += 1;
-          else if (st === "queued" || st === "running") tally.active += 1;
-        }
-        const bits = [
-          tally.done > 0 && `${tally.done} already downloaded`,
-          tally.noFlac > 0 && `${tally.noFlac} have no FLAC at the provider`,
-          tally.refused > 0 && `${tally.refused} had no confident match`,
-          tally.active > 0 && `${tally.active} already in the queue`,
-        ].filter(Boolean);
-        setNote(`Nothing new to queue${bits.length ? ` — ${bits.join(", ")}` : ""}.`);
-        if (tally.done > 0) await rematch();
+      progress.reload();
+      if (res.queued > 0) {
+        setNote({
+          text: `Queued ${res.queued} track${res.queued === 1 ? "" : "s"}. Progress is shown above; details on the Downloads tab.`,
+        });
+        return;
       }
+      const tally = { done: 0, noFlac: 0, refused: 0, active: 0 };
+      for (const t of filtered) {
+        const st = jobById.get(t.id)?.status;
+        if (st === "done") tally.done += 1;
+        else if (st === "no_flac") tally.noFlac += 1;
+        else if (st === "not_found" || st === "no_match") tally.refused += 1;
+        else if (st === "queued" || st === "running") tally.active += 1;
+      }
+      const bits = [
+        tally.done > 0 && `${tally.done} already downloaded`,
+        tally.noFlac > 0 && `${tally.noFlac} have no FLAC at the provider`,
+        tally.refused > 0 && `${tally.refused} had no confident match`,
+        tally.active > 0 && `${tally.active} already in the queue`,
+      ].filter(Boolean);
+      if (res.reason === "paused") {
+        setNote({
+          text:
+            `Downloads are paused${res.paused_until ? ` until ${clockTime(res.paused_until)}` : ""} — nothing was queued` +
+            (bits.length ? ` (${bits.join(", ")}).` : "."),
+          resume: true,
+        });
+      } else if (res.reason === "no_source_ready") {
+        setNote({
+          text: `No download source is ready — nothing was queued${bits.length ? ` (${bits.join(", ")})` : ""}.`,
+        });
+      } else {
+        setNote({ text: `Nothing new to queue${bits.length ? ` — ${bits.join(", ")}` : ""}.` });
+      }
+      if (tally.done > 0) await rematch();
+    } catch (e) {
+      setNote({
+        text: `Could not queue downloads: ${e instanceof Error ? e.message : String(e)}`,
+      });
     } finally {
       setBusy(false);
     }
@@ -324,6 +409,53 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
               </p>
             </div>
           </header>
+          {dlEnabled && (pausedNow || (prog && prog.total > 0)) && (
+            <div className="dl-live">
+              {pausedNow && (
+                <p className="callout warn dl-pause">
+                  Downloads paused{pausedUntil ? ` until ${clockTime(pausedUntil)}` : ""}
+                  {pausedLabels.length ? ` (${pausedLabels.join(" and ")})` : ""}. Nothing new is
+                  queued until they resume.{" "}
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={resumeBusy}
+                    onClick={() => void resumeDownloads()}
+                  >
+                    {resumeBusy ? "Resuming…" : "Resume downloads"}
+                  </button>
+                </p>
+              )}
+              {prog && prog.total > 0 && (
+                <div className="dl-strip" aria-label="Download progress">
+                  <span>
+                    <b>{prog.queued}</b> queued
+                  </span>
+                  <span>
+                    <b className={prog.running > 0 ? "status-running" : undefined}>{prog.running}</b>{" "}
+                    downloading
+                  </span>
+                  <span>
+                    <b>{prog.done}</b> done
+                  </span>
+                  <span className={prog.failed > 0 ? "status-failed" : undefined}>
+                    <b>{prog.failed}</b> failed
+                  </span>
+                  {prog.refused > 0 && (
+                    <span className="status-partial">
+                      <b>{prog.refused}</b> refused
+                    </span>
+                  )}
+                  {prog.queued + prog.running > 0 && (
+                    <span>
+                      ETA <b>{prog.eta_hours != null ? etaText(prog.eta_hours) : "—"}</b>
+                    </span>
+                  )}
+                  <span className="faint">Details on the Downloads tab</span>
+                </div>
+              )}
+            </div>
+          )}
           {dlEnabled && (
             <div className="dl-bar">
               <button
@@ -426,7 +558,20 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
           )}
           {note && (
             <p className="page-sub" style={{ marginTop: 4 }}>
-              {note}
+              {note.text}
+              {note.resume && (
+                <>
+                  {" "}
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={resumeBusy}
+                    onClick={() => void resumeDownloads()}
+                  >
+                    {resumeBusy ? "Resuming…" : "Resume downloads"}
+                  </button>
+                </>
+              )}
               {rematching && " Matching the library…"}
             </p>
           )}
@@ -509,7 +654,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                   onDone={(msg) => {
                     jobs.reload();
                     setMenuOpenId(null);
-                    if (msg) setNote(msg);
+                    if (msg) noteText(msg);
                   }}
                 />
               ) : null
