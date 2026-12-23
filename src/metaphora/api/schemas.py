@@ -341,10 +341,16 @@ class AlbumPlanOut(BaseModel):
 
 
 class DownloadQueueOut(BaseModel):
+    """Result of POST /api/downloads; ``reason`` says why nothing could be queued."""
+
     queued: int
     album_tracks_queued: int = 0
     albums_queued: int = 0
     album_tracks_in_library: int = 0
+    # "" (normal), "paused" (every active source is paused) or "no_source_ready".
+    reason: str = ""
+    paused_until: datetime | None = None
+    paused_sources: list[str] = []
 
 
 class AlbumGroupOut(BaseModel):

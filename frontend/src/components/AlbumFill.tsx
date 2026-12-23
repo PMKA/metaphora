@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { api, type AlbumInfo, type AlbumTrack, type Track } from "../lib/api";
 import { duration } from "../lib/format";
+import { queueNothingNote } from "../lib/queue";
 
 type DiscGroup = { disc: number; tracks: AlbumTrack[] };
 
@@ -87,6 +88,10 @@ export function AlbumFillPanel({
         include_albums: withAlbum,
         album_id: withAlbum ? selected : undefined,
       });
+      if (res.queued === 0 && res.reason) {
+        onDone(queueNothingNote(res).text);
+        return;
+      }
       const extra = res.album_tracks_queued ?? 0;
       const bits = [`Queued ${track.title}`];
       if (withAlbum && extra > 0)

@@ -1,7 +1,7 @@
 import { Fragment, useState } from "react";
 import { api, type AlbumGroup, type DownloadJob, type DownloadProgress } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
-import { when } from "../lib/format";
+import { clockTime, etaText, when } from "../lib/format";
 import { State } from "./State";
 
 const LABEL: Record<DownloadJob["status"], string> = {
@@ -95,15 +95,6 @@ function mb(bytes: number): string {
 function gb(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
   return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-}
-
-function etaText(hours: number | null): string {
-  if (hours == null) return "—";
-  if (hours < 1) return `${Math.round(hours * 60)} min`;
-  const whole = Math.floor(hours);
-  const minutes = Math.round((hours - whole) * 60);
-  if (whole < 48) return `${whole} h ${String(minutes).padStart(2, "0")} m`;
-  return `${Math.floor(hours)} h`;
 }
 
 function elapsed(startedAt: string | null): string {
@@ -277,7 +268,7 @@ function BatchPanel({
 
       {p.paused && (
         <p className="callout warn">
-          Queue paused{p.paused_until ? ` until ${new Date(p.paused_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+          Queue paused{p.paused_until ? ` until ${clockTime(p.paused_until)}` : ""}
           {p.tidal_paused_until && p.spotify_paused_until ? " (Tidal and Spotify)" : p.tidal_paused_until ? " (Tidal)" : p.spotify_paused_until ? " (Spotify)" : ""}.
           Downloads in progress finish their current track; nothing queued is lost.
         </p>
