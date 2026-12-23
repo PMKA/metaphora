@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ from metaphora.acquire.albums import (
     choose_default_release,
     same_recording,
 )
+from metaphora.acquire.enqueue_jobs import EnqueueJobs
 from metaphora.acquire.resolve_store import record_from_outcome, upsert_record
 from metaphora.acquire.sources import (
     PROVIDERS,
@@ -66,6 +68,12 @@ SOURCE_MODES = ("fallback", "single")
 ENQUEUE_CHUNK = 500
 # Per-track library checks are HTTP calls; a bounded pool keeps a bulk enqueue fast.
 LIBRARY_CHECK_CONCURRENCY = 32
+# Navidrome answers roughly 50 searches a second however many run at once, so a big
+# enqueue cannot be made fast by raising the concurrency. Above this many tracks the
+# enqueue skips the per-track library check; the download worker repeats the check
+# right before it fetches a track, so a track already in the library is still skipped.
+LIBRARY_CHECK_INLINE_MAX = 200
+IN_LIBRARY_NOTE = "Already in the library"
 # A chunk's short write transaction can lose a race with another writer (a worker, a
 # second request); retry it from a fresh snapshot.
 ENQUEUE_RETRIES = 3
@@ -221,6 +229,7 @@ class Downloader:
         self.settings = settings
         self.tidal = tidal
         self.library_has = library_has
+        self.enqueue_jobs = EnqueueJobs()
         self._tasks: list[asyncio.Task[None]] = []
         self._waking = asyncio.Event()
         self._stop = asyncio.Event()
@@ -508,6 +517,7 @@ class Downloader:
         ]
 
     async def stop(self) -> None:
+        await self.enqueue_jobs.stop()
         self._stop.set()
         self._waking.set()
         for task in self._tasks:
@@ -532,8 +542,14 @@ class Downloader:
         pinned_source: str | None = None,
         auto: bool = False,
         added_out: list[str] | None = None,
+        check_library: bool = True,
+        progress: Callable[[int, int], None] | None = None,
     ) -> int:
         """Queue tracks for download. Returns how many tracks were newly queued.
+
+        ``check_library=False`` skips the per-track library lookup at enqueue time (the
+        worker repeats it before downloading). ``progress(processed, added)`` is called
+        after every chunk.
 
         ``pinned_source`` is a one-off per-row source choice: only that source is
         used for the job and fallback to another source is disabled. ``auto`` marks
@@ -566,6 +582,7 @@ class Downloader:
         ids = list(dict.fromkeys(track_ids))
         for start in range(0, len(ids), ENQUEUE_CHUNK):
             chunk = ids[start : start + ENQUEUE_CHUNK]
+            t_chunk = time.perf_counter()
             async with self.db.session() as s:
                 tracks = list(
                     (await s.execute(select(Track).where(Track.source_id.in_(chunk)))).scalars()
@@ -579,7 +596,7 @@ class Downloader:
             # for tracks that would actually be queued (never for an active/done row, a
             # track already matched to the library, or when no source is usable).
             to_check: list[Track] = []
-            if self.library_has is not None and sources_to_try:
+            if self.library_has is not None and sources_to_try and check_library:
                 for t in tracks:
                     if not t.url or t.target_id is not None:
                         continue
@@ -589,7 +606,9 @@ class Downloader:
                     if self._retry_candidate(existing, retry, retry_source) is not None:
                         continue
                     to_check.append(t)
+            t_read = time.perf_counter()
             in_library = await self._in_library(to_check)
+            t_lib = time.perf_counter()
 
             # One short write transaction per chunk. Another writer (a download worker or
             # a second request) can commit between our fresh read and our commit, which
@@ -624,6 +643,19 @@ class Downloader:
             added += chunk_added
             if added_out is not None:
                 added_out.extend(chunk_queued)
+            log.info(
+                "Enqueue chunk %d-%d: read %.2fs, library check %.2fs (%d tracks), "
+                "write %.2fs, %d queued",
+                start,
+                start + len(chunk),
+                t_read - t_chunk,
+                t_lib - t_read,
+                len(to_check),
+                time.perf_counter() - t_lib,
+                chunk_added,
+            )
+            if progress is not None:
+                progress(min(start + len(chunk), len(ids)), added)
         if added:
             self.wake()
         return added
@@ -684,6 +716,13 @@ class Downloader:
                 by_source = {r.source: r for r in existing}
                 for source in sources_to_try:
                     row = by_source.get(source)
+                    if (
+                        row is not None
+                        and not retry
+                        and row.status == "skipped"
+                        and row.error == IN_LIBRARY_NOTE
+                    ):
+                        continue  # the worker found it in the library; re-posting must not redo it
                     if row is not None and row.status in REFUSED_STATUSES:
                         if (
                             row.status == "no_flac"
@@ -1585,6 +1624,15 @@ class Downloader:
                     return row
             return None
 
+    async def _release_tidal_slot(self, job: Download) -> None:
+        """A job skipped before any Tidal request must not use the hourly cap or the gap."""
+        if self._last_tidal_started == job.started_at:
+            self._last_tidal_started = None
+        async with self.db.session() as s:
+            row = await s.get(Download, (job.source_id, job.source))
+            if row is not None:
+                row.started_at = None
+
     def _tidal_gap_elapsed(self, now: datetime) -> bool:
         if self._last_tidal_started is None:
             return True
@@ -1599,6 +1647,15 @@ class Downloader:
     # -- Spotify path (unchanged behaviour) --------------------------------------
 
     async def _run_job_spotify(self, job: Download) -> None:
+        if self.library_has is not None:
+            try:
+                async with self.db.session() as s:
+                    track = await s.get(Track, job.source_id)
+                if track is not None and await self.library_has(track):
+                    await self._finish(job, "skipped", error=IN_LIBRARY_NOTE)
+                    return
+            except Exception:
+                log.warning("Library check failed before Spotify download; continuing")
         cmd = [
             str(self.bin_path),
             "--audio-quality",
@@ -1725,7 +1782,8 @@ class Downloader:
         if self.library_has is not None:
             try:
                 if await self.library_has(track):
-                    await self._finish(job, "skipped", error="Already in the library")
+                    await self._release_tidal_slot(job)  # a library skip is not a Tidal download
+                    await self._finish(job, "skipped", error=IN_LIBRARY_NOTE)
                     return
             except Exception:
                 log.warning("Library check failed before Tidal download; continuing")
