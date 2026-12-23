@@ -12,6 +12,7 @@ import asyncio
 import time
 from pathlib import Path
 
+import pytest
 from sqlalchemy import func, select
 
 from metaphora.acquire.download import ENQUEUE_CHUNK, LIBRARY_CHECK_CONCURRENCY, Downloader
@@ -230,3 +231,62 @@ async def test_enqueue_respects_limit_and_dedupes_ids(db: Database, tmp_path: Pa
     assert len(added_out) == ENQUEUE_CHUNK
     assert len(set(added_out)) == ENQUEUE_CHUNK
     assert await count_downloads(db) == ENQUEUE_CHUNK
+
+
+async def test_enqueue_retries_a_chunk_when_a_concurrent_writer_wins(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
+    settings = make_settings(tmp_path)
+    total = ENQUEUE_CHUNK + 3
+    async with db.session() as s:
+        s.add_all([bulk_track(i) for i in range(total)])
+
+    dl = Downloader(db, settings)
+    real = dl._write_chunk  # type: ignore[attr-defined]
+    calls = 0
+
+    async def flaky(*args: object, **kwargs: object) -> tuple[int, list[str]]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("INSERT INTO downloads", {}, Exception("database is locked"))
+        if calls == 2:
+            raise IntegrityError("INSERT INTO downloads", {}, Exception("UNIQUE constraint failed"))
+        return await real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(dl, "_write_chunk", flaky)
+    monkeypatch.setattr("metaphora.acquire.download.ENQUEUE_RETRY_DELAY", 0.001)
+    added_out: list[str] = []
+    ids = [f"t{i:05d}" for i in range(total)]
+    queued = await dl.enqueue(ids, added_out=added_out)
+    # Each chunk is attempted until its write commits; nothing is counted twice.
+    assert calls == 4
+    assert queued == total
+    assert len(added_out) == total == len(set(added_out))
+    assert await count_downloads(db) == total
+
+
+async def test_enqueue_counts_nothing_when_a_chunk_write_keeps_failing(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    settings = make_settings(tmp_path)
+    async with db.session() as s:
+        s.add_all([bulk_track(i) for i in range(3)])
+
+    dl = Downloader(db, settings)
+
+    async def always_locked(*_args: object, **_kwargs: object) -> tuple[int, list[str]]:
+        raise OperationalError("INSERT INTO downloads", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(dl, "_write_chunk", always_locked)
+    monkeypatch.setattr("metaphora.acquire.download.ENQUEUE_RETRY_DELAY", 0.001)
+    monkeypatch.setattr("metaphora.acquire.download.ENQUEUE_RETRIES", 2)
+    added_out: list[str] = []
+    with pytest.raises(OperationalError):
+        await dl.enqueue(["t00000", "t00001", "t00002"], added_out=added_out)
+    assert added_out == []
+    assert await count_downloads(db) == 0

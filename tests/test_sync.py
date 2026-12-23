@@ -402,14 +402,14 @@ async def test_run_sync_marks_the_stuck_run_failed_when_its_task_dies(
 
     class DyingEngine:
         running = True
-        current_run: int | None = 84
+        current_run: int | None = 7
         progress: ClassVar[dict[str, object]] = {}
 
         async def run(
             self, trigger: str, only: set[str] | None = None, offline: bool = False
         ) -> int:
             # The engine writes its 'running' row, then the final write fails because
-            # the database is locked (run 84 on 2026-12-23).
+            # the database is locked.
             async with db.session() as s:
                 run = Run(trigger=trigger, status="running")
                 s.add(run)
@@ -485,7 +485,7 @@ async def test_orphaned_runs_are_left_alone_while_a_sync_is_running(
 
     class BusyEngine:
         running = True
-        current_run: int | None = 84
+        current_run: int | None = 7
         progress: ClassVar[dict[str, object]] = {}
 
     svc = Services(Settings(data_dir=tmp_path, _env_file=None))  # type: ignore[call-arg]
