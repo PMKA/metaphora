@@ -120,14 +120,26 @@ class Services:
 
     async def _fail_interrupted_runs(self) -> None:
         """A run left 'running' by a previous process was interrupted; record that honestly."""
+        await self.mark_orphaned_runs("interrupted by restart")
+
+    async def mark_orphaned_runs(self, reason: str) -> int:
+        """Record runs stuck at 'running' as failed when no sync task is active.
+
+        A sync task can die before it writes its outcome (for example an
+        ``OperationalError: database is locked`` in the final write), which used to
+        leave the run row 'running' until the next restart.
+        """
+        if self.engine is not None and self.engine.running:
+            return 0
         async with self.db.session() as s:
             rows = list((await s.scalars(select(Run).where(Run.status == "running"))).all())
             for row in rows:
                 row.status = "failed"
-                row.error = "interrupted by restart"
+                row.error = reason
                 row.finished_at = utcnow()
         if rows:
-            log.warning("Marked %d interrupted sync run(s) as failed.", len(rows))
+            log.warning("Marked %d orphaned sync run(s) as failed (%s).", len(rows), reason)
+        return len(rows)
 
     def _load_plugins(self) -> None:
         s = self.settings
@@ -193,10 +205,22 @@ class Services:
         if self.source and not offline and not (await self.source.status()).ready:
             log.info("Skipping %s sync: %s is not connected.", trigger, self.source.name)
             return None
+        # A task that died before finishing leaves its run row 'running'; clean it up.
+        await self.mark_orphaned_runs("task ended without finishing")
         try:
             result = await self.engine.run(trigger, only, offline)
         except AlreadyRunning:
             return None
+        except Exception as exc:
+            # The final write can fail (e.g. a transient 'database is locked') and leave
+            # the run row 'running'; record the failure rather than leaving it stuck.
+            try:
+                await self.mark_orphaned_runs(
+                    f"{exc.__class__.__name__}: sync task ended without recording its result"
+                )
+            except Exception:
+                log.warning("Could not mark the interrupted sync run failed", exc_info=True)
+            raise
         if (
             not offline
             and trigger in ("schedule", "startup", "manual")

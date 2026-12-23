@@ -414,6 +414,15 @@ async def reset_schedule(svc: Svc) -> S.ScheduleOut:
 # -- Sync runs -----------------------------------------------------------------
 
 
+def _sync_done(task: asyncio.Task[object]) -> None:
+    _background.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log.error("Sync task failed: %s: %s", exc.__class__.__name__, exc)
+
+
 @router.post("/sync", status_code=202)
 async def start_sync(svc: Svc, body: S.SyncRequest | None = None) -> dict[str, bool]:
     if svc.engine is None:
@@ -424,7 +433,7 @@ async def start_sync(svc: Svc, body: S.SyncRequest | None = None) -> dict[str, b
     offline = bool(body and body.offline)
     task: asyncio.Task[object] = asyncio.create_task(svc.run_sync("manual", only, offline))
     _background.add(task)
-    task.add_done_callback(_background.discard)
+    task.add_done_callback(_sync_done)
     await asyncio.sleep(0.05)
     return {"started": True}
 

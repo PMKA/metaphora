@@ -1,5 +1,8 @@
 from dataclasses import replace
+from pathlib import Path
+from typing import ClassVar
 
+import pytest
 from sqlalchemy import select
 
 from metaphora.core.models import LibraryTrack, SourceTrack
@@ -314,3 +317,181 @@ async def test_cover_failure_does_not_fail_the_playlist(db: Database) -> None:
         assert run and run.status == "ok" and run.errors == 0
         p = await s.get(Playlist, "p1")
         assert p and p.status == "synced"
+
+
+async def test_operational_error_in_run_body_is_recorded_failed(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+
+    async def locked(*_args: object, **_kwargs: object) -> None:
+        raise OperationalError("UPDATE tracks", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(engine, "_run", locked)
+    run_id = await engine.run()
+    async with db.session() as s:
+        run = await s.get(Run, run_id)
+    assert run is not None
+    assert run.status == "failed"
+    assert run.error is not None and run.error.startswith("OperationalError")
+
+
+async def test_run_finalize_retries_while_the_database_is_busy(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+    real = engine._write_run_result
+    calls = 0
+
+    async def flaky(*args: object, **kwargs: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise OperationalError("UPDATE runs", {}, Exception("database is locked"))
+        await real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(engine, "_write_run_result", flaky)
+    monkeypatch.setattr("metaphora.core.sync.FINALIZE_RETRY_DELAY", 0.01)
+    run_id = await engine.run()
+    async with db.session() as s:
+        run = await s.get(Run, run_id)
+    assert run is not None and run.status == "ok"
+    assert calls == 3
+
+
+async def test_finalize_gives_up_loudly_instead_of_leaving_the_run_running(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    source = FakeSource()
+    source.add("p1", "Mix", [st("s1", "One")])
+    target = FakeTarget([lt("a", "One")])
+    engine = SyncEngine(db, source, target)
+
+    async def always_locked(*_args: object, **_kwargs: object) -> None:
+        raise OperationalError("UPDATE runs", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(engine, "_write_run_result", always_locked)
+    monkeypatch.setattr("metaphora.core.sync.FINALIZE_RETRY_DELAY", 0.01)
+    monkeypatch.setattr("metaphora.core.sync.FINALIZE_RETRIES", 2)
+    with pytest.raises(OperationalError):
+        await engine.run()
+    # The lock is released and no sync is left marked as running.
+    assert engine.running is False
+    assert engine.current_run is None
+
+
+async def test_run_sync_marks_the_stuck_run_failed_when_its_task_dies(
+    db: Database, tmp_path: Path
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from metaphora.config import Settings
+    from metaphora.services import Services
+
+    class DyingEngine:
+        running = True
+        current_run: int | None = 7
+        progress: ClassVar[dict[str, object]] = {}
+
+        async def run(
+            self, trigger: str, only: set[str] | None = None, offline: bool = False
+        ) -> int:
+            # The engine writes its 'running' row, then the final write fails because
+            # the database is locked.
+            async with db.session() as s:
+                run = Run(trigger=trigger, status="running")
+                s.add(run)
+                await s.flush()
+                self.current_run = run.id
+            self.running = False
+            raise OperationalError("UPDATE runs", {}, Exception("database is locked"))
+
+    svc = Services(Settings(data_dir=tmp_path, _env_file=None))  # type: ignore[call-arg]
+    svc.db = db
+    dying = DyingEngine()
+    svc.engine = dying  # type: ignore[assignment]
+    with pytest.raises(OperationalError):
+        await svc.run_sync("manual")
+    async with db.session() as s:
+        row = await s.get(Run, dying.current_run or 0)
+    assert row is not None
+    assert row.status == "failed"
+    assert row.error is not None and "OperationalError" in row.error
+    assert row.finished_at is not None
+
+
+async def test_run_sync_cleans_up_a_stale_running_row_on_the_next_sync(
+    db: Database, tmp_path: Path
+) -> None:
+    from metaphora.config import Settings
+    from metaphora.services import Services
+
+    async with db.session() as s:
+        stale = Run(trigger="manual", status="running")
+        s.add(stale)
+        await s.flush()
+        stale_id = stale.id
+
+    class DoneEngine:
+        running = False
+        current_run: int | None = None
+        progress: ClassVar[dict[str, object]] = {}
+
+        async def run(
+            self, trigger: str, only: set[str] | None = None, offline: bool = False
+        ) -> int:
+            assert await self._no_running_rows(db) is False
+            return 1
+
+        @staticmethod
+        async def _no_running_rows(db: Database) -> bool:
+            async with db.session() as s:
+                rows = (await s.scalars(select(Run).where(Run.status == "running"))).all()
+            return len(rows) > 0
+
+    svc = Services(Settings(data_dir=tmp_path, _env_file=None))  # type: ignore[call-arg]
+    svc.db = db
+    svc.engine = DoneEngine()  # type: ignore[assignment]
+    assert await svc.run_sync("manual") == 1
+    async with db.session() as s:
+        row = await s.get(Run, stale_id)
+    assert row is not None and row.status == "failed"
+    assert row.error == "task ended without finishing"
+
+
+async def test_orphaned_runs_are_left_alone_while_a_sync_is_running(
+    db: Database, tmp_path: Path
+) -> None:
+    from metaphora.config import Settings
+    from metaphora.services import Services
+
+    async with db.session() as s:
+        live = Run(trigger="manual", status="running")
+        s.add(live)
+        await s.flush()
+        run_id = live.id
+
+    class BusyEngine:
+        running = True
+        current_run: int | None = 7
+        progress: ClassVar[dict[str, object]] = {}
+
+    svc = Services(Settings(data_dir=tmp_path, _env_file=None))  # type: ignore[call-arg]
+    svc.db = db
+    svc.engine = BusyEngine()  # type: ignore[assignment]
+    assert await svc.mark_orphaned_runs("task ended without finishing") == 0
+    async with db.session() as s:
+        row = await s.get(Run, run_id)
+    assert row is not None and row.status == "running"
