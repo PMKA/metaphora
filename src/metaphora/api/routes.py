@@ -1447,6 +1447,7 @@ async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
         tidal_enabled=tidal_enabled,
         tidal_quality=tidal_quality,
         tidal_hourly_cap=s.tidal_hourly_cap,
+        tidal_concurrency=await dl.current_tidal_concurrency() if dl else s.tidal_concurrency,
         album_mode=await dl.current_album_mode() if dl else "ask",
         tidal=tidal_status_out,
         spotify=spotify_status_out,
@@ -1492,6 +1493,8 @@ async def put_download_settings(body: S.DownloadSettingsIn, svc: Svc) -> S.Downl
         await dl.set_tidal_enabled(body.tidal_enabled)
     if body.tidal_quality is not None:
         await dl.set_tidal_quality(body.tidal_quality)
+    if body.tidal_concurrency is not None:
+        await dl.set_tidal_concurrency(body.tidal_concurrency)
     if body.album_mode is not None:
         try:
             await dl.set_album_mode(body.album_mode)

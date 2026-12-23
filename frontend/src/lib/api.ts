@@ -364,6 +364,7 @@ export type DownloadSettings = {
   tidal_enabled: boolean;
   tidal_quality: string;
   tidal_hourly_cap: number;
+  tidal_concurrency: number;
   album_mode: "song_only" | "ask" | "whole_album" | string;
   tidal: TidalStatus;
   spotify: SpotifyStatus;
@@ -721,6 +722,7 @@ export const api = {
     spotify_enabled?: boolean;
     tidal_enabled?: boolean;
     tidal_quality?: "high" | "max";
+    tidal_concurrency?: number;
     album_mode?: "song_only" | "ask" | "whole_album";
   }) => call<DownloadSettings>("PUT", "/downloads/settings", s),
   sourceLoginStart: (source: string) =>

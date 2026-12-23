@@ -518,50 +518,72 @@ class TidalApi:
     async def refresh_if_needed(self, force: bool = False) -> bool:
         """Ask tiddl to refresh the session (tiddl owns auth.json)."""
         async with self._refreshing:
+            return await self._refresh_locked(force)
+
+    async def ensure_fresh(self, within: float = 900.0) -> bool:
+        """Refresh the session before it gets close to expiry.
+
+        ``tiddl download`` refreshes by itself when under 10 minutes remain, so two
+        downloads starting together near expiry would race on the same refresh token
+        and rewrite ``auth.json`` at once. Refreshing here, under the same lock as
+        :meth:`refresh_if_needed`, leaves every spawned tiddl a token it will not
+        try to refresh.
+        """
+        async with self._refreshing:
             state = self.auth.state()
-            if state.status == "signed_in" and not force:
-                self._refresh_failed_at = None
+            session = state.session
+            if session is None or not session.has_refresh:
+                return state.status == "signed_in"
+            if not session.expired() and session.expires_at - time.time() >= within:
                 return True
-            if (
-                self._refresh_failed_at is not None
-                and not force
-                and time.monotonic() - self._refresh_failed_at < 60.0
-            ):
-                return False
-            if state.session is None or not state.session.has_refresh:
-                return False
-            binary = self._bin_path() if self._bin_path else None
-            if binary is None:
-                return False
-            env = dict(os.environ)
-            env["TIDDL_PATH"] = str(self._tiddl_dir)
-            env.update(_proxy_env(self._proxy))
-            args = [str(binary), "auth", "refresh"]
-            if force:
-                args.append("--force")
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *args,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                    env=env,
-                )
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=self._refresh_timeout)
-                if proc.returncode not in (0, None):
-                    proc.kill()
-                    await proc.wait()
-                    log.warning("tiddl auth refresh failed (exit %s)", proc.returncode)
-                    self._refresh_failed_at = time.monotonic()
-                    return False
-            except OSError as exc:
-                log.warning("Could not run tiddl auth refresh: %s", exc)
+            return await self._refresh_locked(True)
+
+    async def _refresh_locked(self, force: bool) -> bool:
+        """Refresh the token; the caller holds ``self._refreshing``."""
+        state = self.auth.state()
+        if state.status == "signed_in" and not force:
+            self._refresh_failed_at = None
+            return True
+        if (
+            self._refresh_failed_at is not None
+            and not force
+            and time.monotonic() - self._refresh_failed_at < 60.0
+        ):
+            return False
+        if state.session is None or not state.session.has_refresh:
+            return False
+        binary = self._bin_path() if self._bin_path else None
+        if binary is None:
+            return False
+        env = dict(os.environ)
+        env["TIDDL_PATH"] = str(self._tiddl_dir)
+        env.update(_proxy_env(self._proxy))
+        args = [str(binary), "auth", "refresh"]
+        if force:
+            args.append("--force")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+            )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=self._refresh_timeout)
+            if proc.returncode not in (0, None):
+                proc.kill()
+                await proc.wait()
+                log.warning("tiddl auth refresh failed (exit %s)", proc.returncode)
                 self._refresh_failed_at = time.monotonic()
                 return False
-            self.auth._stamp = None  # force a reload of the rewritten auth.json
-            ok = self.auth.state().status == "signed_in"
-            self._refresh_failed_at = None if ok else time.monotonic()
-            return ok
+        except OSError as exc:
+            log.warning("Could not run tiddl auth refresh: %s", exc)
+            self._refresh_failed_at = time.monotonic()
+            return False
+        self.auth._stamp = None  # force a reload of the rewritten auth.json
+        ok = self.auth.state().status == "signed_in"
+        self._refresh_failed_at = None if ok else time.monotonic()
+        return ok
 
     async def _token_and_country(self) -> tuple[str, str]:
         state = self.auth.state()
@@ -1685,9 +1707,43 @@ class TidalFetcher:
         binary = self.binary_path()
         if binary is None:
             return TidalDownload("failed", "tiddl binary not found")
+        # Each tiddl run gets its own config dir: auth.json and config.toml are
+        # shared by link, but tiddl's sqlite API cache is per job, so concurrent runs
+        # never contend for one cache database.
+        home = staging_dir.with_name(staging_dir.name + ".tiddl")
+        try:
+            await asyncio.to_thread(self._prepare_tiddl_home, home)
+            return await self._download_in(
+                binary, match, quality, staging_dir, home, track, on_progress
+            )
+        finally:
+            await asyncio.to_thread(shutil.rmtree, home, True)
+
+    def _prepare_tiddl_home(self, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        for name in ("auth.json", "config.toml"):
+            src = (self.dir / name).resolve()
+            if src.exists():
+                link = home / name
+                if not link.exists():
+                    link.symlink_to(src)
+
+    async def _download_in(
+        self,
+        binary: Path,
+        match: TidalMatch,
+        quality: str,
+        staging_dir: Path,
+        home: Path,
+        track: Track,
+        on_progress: ProgressCallback | None,
+    ) -> TidalDownload:
         if quality not in TIDAL_QUALITIES:
             quality = "high"
         await asyncio.to_thread(staging_dir.mkdir, parents=True, exist_ok=True)
+        # Keep the shared tiddl session away from its own expiry refresh window
+        # (10 min): concurrent tiddl processes must not refresh the same token.
+        await self.api.ensure_fresh()
         cmd = [
             str(binary),
             "download",
@@ -1706,7 +1762,7 @@ class TidalFetcher:
             f"https://tidal.com/track/{match.provider_id}",
         ]
         env = dict(os.environ)
-        env["TIDDL_PATH"] = str(self.dir)
+        env["TIDDL_PATH"] = str(home)
         env.update(_proxy_env(self.settings.download_proxy))
         log.info("Tidal download %s (track %s, %s)", track.title, match.provider_id, quality)
         try:
