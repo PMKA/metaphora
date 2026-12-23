@@ -614,6 +614,12 @@ def test_api_album_info_settings_queue_and_group_controls(tmp_path: Path) -> Non
         csrf = str(setup_and_login(client)["csrf_token"])
         headers = {"X-CSRF-Token": csrf}
         svc = client.app.state.services
+        # Stop the background worker: this test drives the queue rows directly and
+        # asserts how many queued jobs the album-group cancel stops. A worker that
+        # claims a row between the queue and cancel requests would make that count
+        # depend on timing (it was flaky on a slow CI runner).
+        assert client.portal is not None
+        client.portal.call(svc.downloader.stop)
         svc.tidal.resolver = TidalResolver(fake)
         svc.tidal.api = fake
         db_path = tmp_path / "metaphora.db"
