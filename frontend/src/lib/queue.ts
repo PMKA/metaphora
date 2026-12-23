@@ -1,3 +1,4 @@
+import type { SourceInfo } from "./api";
 import { clockTime } from "./format";
 
 export type QueueResult = {
@@ -21,4 +22,20 @@ export function queueNothingNote(res: QueueResult): QueueNote {
     return { text: "No download source is ready — nothing was queued." };
   }
   return { text: "Nothing new to queue." };
+}
+
+// Why a source can't be used right now, in plain words: a pause deadline is shown in local
+// clock time instead of the raw ISO timestamp the API's `detail` carries.
+export function sourceNotReadyText(s: SourceInfo): string {
+  const when = clockTime(s.paused_until);
+  if (s.pause_reason === "rate_limit" || s.state === "rate_limited") {
+    return `Rate-limited${when ? ` until ${when}` : ""}`;
+  }
+  if (s.pause_reason === "manual") {
+    return `Paused by you${when ? ` until ${when}` : ""}`;
+  }
+  if (s.pause_reason === "legacy" || s.state === "paused") {
+    return `Paused${when ? ` until ${when}` : ""}`;
+  }
+  return s.detail || s.state;
 }

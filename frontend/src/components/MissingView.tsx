@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type AlbumPlan, type DownloadJob, type Track } from "../lib/api";
+import { ApiError, api, type AlbumPlan, type DownloadJob, type Track } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { clockTime, etaText } from "../lib/format";
-import { queueNothingNote, type QueueNote } from "../lib/queue";
+import { queueNothingNote, sourceNotReadyText, type QueueNote } from "../lib/queue";
 import { AlbumFillPanel } from "./AlbumFill";
 import { TrackTable } from "./TrackTable";
 import { State } from "./State";
@@ -31,6 +31,14 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [note, setNote] = useState<Note | null>(null);
   const noteText = (text: string | null) => setNote(text ? { text } : null);
+  // A bulk queue request can outlive the browser's patience while the server keeps
+  // working: a network/timeout error is not a refusal, so say it may still be queuing.
+  const queueErrorNote = (e: unknown): Note => {
+    if (e instanceof ApiError) return { text: `Could not queue downloads: ${e.message}` };
+    return {
+      text: "Still queuing on the server — the browser stopped waiting. Check the Downloads tab in a moment.",
+    };
+  };
   const pickOf = (id: string) => picked[id] ?? "auto";
   const chosenSource = (id: string) => {
     const value = pickOf(id);
@@ -231,7 +239,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
           : queueNothingNote(res),
       );
     } catch (e) {
-      noteText(e instanceof Error ? e.message : String(e));
+      setNote(queueErrorNote(e));
     } finally {
       setBulkBusy(false);
     }
@@ -274,7 +282,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
             },
       );
     } catch (e) {
-      noteText(e instanceof Error ? e.message : String(e));
+      setNote(queueErrorNote(e));
     } finally {
       setBulkBusy(false);
     }
@@ -345,9 +353,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
       }
       if (tally.done > 0) await rematch();
     } catch (e) {
-      setNote({
-        text: `Could not queue downloads: ${e instanceof Error ? e.message : String(e)}`,
-      });
+      setNote(queueErrorNote(e));
     } finally {
       setBusy(false);
     }
@@ -385,7 +391,7 @@ export function MissingView({ lidarr }: { lidarr: boolean }) {
                       ? `single-source mode: ${dlEnabledSources[0]?.label ?? "no source"} not ready`
                       : "no download source ready"}
                     {dlNotReady
-                      .map((s) => ` (${s.label}: ${s.detail || s.state})`)
+                      .map((s) => ` (${s.label}: ${sourceNotReadyText(s)})`)
                       .join("")}
                   </span>
                 )}

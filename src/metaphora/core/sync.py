@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import OperationalError
 
 from metaphora.core.matching import LibraryIndex, Matcher, MatcherConfig
 from metaphora.core.models import (
@@ -72,6 +73,10 @@ class Counters:
 
 DEFAULT_COOLDOWN = 30 * 60
 MAX_COOLDOWN = 24 * 3600
+# Recording a run's outcome must survive a brief 'database is locked': a sync that
+# died of OperationalError must end up failed, never stuck at 'running'.
+FINALIZE_RETRIES = 4
+FINALIZE_RETRY_DELAY = 0.5
 
 
 def comment_for(description: str, source_name: str) -> str:
@@ -154,22 +159,57 @@ class SyncEngine:
             finally:
                 self.current_run = None
                 self.progress = {}
-                async with self.db.session() as s:
-                    run_row = await s.get(Run, run_id)
-                    assert run_row is not None
-                    run_row.status, run_row.error, run_row.finished_at = status, error, utcnow()
-                    run_row.log = rlog.entries
-                    for k in (
-                        "playlists",
-                        "tracks",
-                        "matched",
-                        "created",
-                        "updated",
-                        "covers",
-                        "errors",
-                    ):
-                        setattr(run_row, k, getattr(counts, k))
+                await self._finalize_run(run_id, status, error, rlog, counts)
             return run_id
+
+    async def _finalize_run(
+        self,
+        run_id: int,
+        status: str,
+        error: str | None,
+        rlog: RunLog,
+        counts: Counters,
+    ) -> None:
+        """Record the run's outcome, retrying while the database is briefly locked."""
+        delay = FINALIZE_RETRY_DELAY
+        for attempt in range(FINALIZE_RETRIES + 1):
+            try:
+                await self._write_run_result(run_id, status, error, rlog, counts)
+                return
+            except OperationalError:
+                if attempt >= FINALIZE_RETRIES:
+                    raise
+                log.warning(
+                    "Sync run %s could not be recorded yet (database busy); retrying in %.1fs",
+                    run_id,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 2.0)
+
+    async def _write_run_result(
+        self,
+        run_id: int,
+        status: str,
+        error: str | None,
+        rlog: RunLog,
+        counts: Counters,
+    ) -> None:
+        async with self.db.session() as s:
+            run_row = await s.get(Run, run_id)
+            assert run_row is not None
+            run_row.status, run_row.error, run_row.finished_at = status, error, utcnow()
+            run_row.log = rlog.entries
+            for k in (
+                "playlists",
+                "tracks",
+                "matched",
+                "created",
+                "updated",
+                "covers",
+                "errors",
+            ):
+                setattr(run_row, k, getattr(counts, k))
 
     async def refresh_playlists(self) -> list[SourcePlaylistSummary]:
         """Fetch the source's playlist list and store it, without syncing.

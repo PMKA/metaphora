@@ -60,6 +60,12 @@ log = logging.getLogger(__name__)
 QUALITIES = ("best", "flac", "ogg320", "ogg160", "aac")
 BIN_NAME = "spotify-lossless"
 SOURCE_MODES = ("fallback", "single")
+# Enqueue works in chunks: one prefetch + one short write transaction per chunk, so
+# queueing a whole Missing list (~5,000 tracks) never holds the SQLite write lock
+# for more than a moment and a concurrent sync keeps working.
+ENQUEUE_CHUNK = 500
+# Per-track library checks are HTTP calls; a bounded pool keeps a bulk enqueue fast.
+LIBRARY_CHECK_CONCURRENCY = 32
 
 _BITRATE_RE = re.compile(r"(\d+)\s*bit/s", re.IGNORECASE)
 
@@ -123,6 +129,21 @@ PAUSE_MANUAL = "manual"
 PAUSE_RATE_LIMIT = "rate_limit"
 PAUSE_LEGACY = "legacy"
 CANCELLED_BY_USER = "cancelled by you"
+ACTIVE_STATUSES = frozenset({"queued", "running", "done"})
+
+
+def _rows_by_track(rows: list[Download]) -> dict[str, list[Download]]:
+    """Group download rows by track, newest first (the order a retry picks from)."""
+    grouped: dict[str, list[Download]] = {}
+    for row in rows:
+        grouped.setdefault(row.source_id, []).append(row)
+    for track_rows in grouped.values():
+        track_rows.sort(key=lambda r: r.updated_at, reverse=True)
+    return grouped
+
+
+def _has_active_row(rows: list[Download]) -> bool:
+    return any(r.status in ACTIVE_STATUSES for r in rows)
 
 
 @dataclass(frozen=True)
@@ -537,103 +558,153 @@ class Downloader:
             sources_to_try = eligible
         chosen_quality = {source: await self._job_quality(source, explicit) for source in PROVIDERS}
         added = 0
-        async with self.db.session() as s:
-            rows = (
-                (await s.execute(select(Track).where(Track.source_id.in_(track_ids))))
-                .scalars()
-                .all()
-            )
-            for t in rows:
-                if limit is not None and added >= limit:
-                    break
-                if not t.url:
-                    continue
-                existing = list(
-                    (
-                        await s.scalars(
-                            select(Download)
-                            .where(Download.source_id == t.source_id)
-                            .order_by(Download.updated_at.desc())
-                        )
-                    ).all()
+        ids = list(dict.fromkeys(track_ids))
+        for start in range(0, len(ids), ENQUEUE_CHUNK):
+            chunk = ids[start : start + ENQUEUE_CHUNK]
+            async with self.db.session() as s:
+                tracks = list(
+                    (await s.execute(select(Track).where(Track.source_id.in_(chunk)))).scalars()
                 )
-                if any(r.status in ("queued", "running", "done") for r in existing):
-                    # One track, one job: already active or already downloaded somewhere.
-                    continue
-                if t.target_id is not None:
-                    # Already matched in the library (any source).
-                    continue
-                if retry and existing:
-                    retry_rows = (
-                        [r for r in existing if r.source == retry_source.strip().lower()]
-                        if retry_source
-                        else existing
-                    )
-                    candidate = retry_rows[0] if retry_rows else None
-                    if (
-                        candidate is not None
-                        and candidate.status in ("failed", *REFUSED_STATUSES)
-                        and candidate.source in PROVIDERS
-                    ):
-                        await self._reset_row(
-                            candidate,
-                            t,
-                            candidate.source,
-                            chosen_quality.get(candidate.source, ""),
-                            pinned=candidate.pinned,
-                            auto=auto,
-                        )
-                        added += 1
-                        if added_out is not None:
-                            added_out.append(t.source_id)
+                existing_rows = list(
+                    (await s.scalars(select(Download).where(Download.source_id.in_(chunk)))).all()
+                )
+            existing_by_track = _rows_by_track(existing_rows)
+
+            # The library check is one round trip per track; run it concurrently and only
+            # for tracks that would actually be queued (never for an active/done row, a
+            # track already matched to the library, or when no source is usable).
+            to_check: list[Track] = []
+            if self.library_has is not None and sources_to_try:
+                for t in tracks:
+                    if not t.url or t.target_id is not None:
                         continue
-                if self.library_has is not None:
-                    try:
-                        if await self.library_has(t):
+                    existing = existing_by_track.get(t.source_id, [])
+                    if _has_active_row(existing):
+                        continue
+                    if self._retry_candidate(existing, retry, retry_source) is not None:
+                        continue
+                    to_check.append(t)
+            in_library = await self._in_library(to_check)
+
+            async with self.db.session() as s:
+                # Re-read inside the write transaction: a worker may have claimed a row
+                # while the library checks were running.
+                fresh_rows = list(
+                    (await s.scalars(select(Download).where(Download.source_id.in_(chunk)))).all()
+                )
+                fresh_by_track = _rows_by_track(fresh_rows)
+                for t in tracks:
+                    if limit is not None and added >= limit:
+                        break
+                    if not t.url:
+                        continue
+                    existing = fresh_by_track.get(t.source_id, [])
+                    if _has_active_row(existing):
+                        # One track, one job: already active or already downloaded somewhere.
+                        continue
+                    if t.target_id is not None:
+                        # Already matched in the library (any source).
+                        continue
+                    if retry and existing:
+                        candidate = self._retry_candidate(existing, retry, retry_source)
+                        if candidate is not None:
+                            await self._reset_row(
+                                candidate,
+                                t,
+                                candidate.source,
+                                chosen_quality.get(candidate.source, ""),
+                                pinned=candidate.pinned,
+                                auto=auto,
+                            )
+                            added += 1
+                            if added_out is not None:
+                                added_out.append(t.source_id)
                             continue
-                    except Exception:
-                        log.warning("Library check failed; queueing %s anyway", t.title)
-                by_source = {r.source: r for r in existing}
-                for source in sources_to_try:
-                    row = by_source.get(source)
-                    if row is not None and row.status in REFUSED_STATUSES:
-                        if (
-                            row.status == "no_flac"
-                            and source == "spotify"
-                            and chosen_quality.get("spotify", "flac") != "flac"
-                        ):
-                            pass  # an explicit non-FLAC quality can still retry Spotify
-                        else:
-                            continue
-                    if row is not None:
-                        await self._reset_row(
-                            row,
-                            t,
-                            source,
-                            chosen_quality.get(source, ""),
-                            pinned=pinned is not None,
-                            auto=auto,
-                        )
-                    else:
-                        s.add(
-                            Download(
-                                source_id=t.source_id,
-                                source=source,
-                                url=t.url,
-                                title=t.title,
-                                artists=list(t.artists or []),
-                                quality=chosen_quality.get(source, ""),
+                    if t.source_id in in_library:
+                        continue
+                    by_source = {r.source: r for r in existing}
+                    for source in sources_to_try:
+                        row = by_source.get(source)
+                        if row is not None and row.status in REFUSED_STATUSES:
+                            if (
+                                row.status == "no_flac"
+                                and source == "spotify"
+                                and chosen_quality.get("spotify", "flac") != "flac"
+                            ):
+                                pass  # an explicit non-FLAC quality can still retry Spotify
+                            else:
+                                continue
+                        if row is not None:
+                            await self._reset_row(
+                                row,
+                                t,
+                                source,
+                                chosen_quality.get(source, ""),
                                 pinned=pinned is not None,
                                 auto=auto,
                             )
-                        )
-                    added += 1
-                    if added_out is not None:
-                        added_out.append(t.source_id)
-                    break
+                        else:
+                            s.add(
+                                Download(
+                                    source_id=t.source_id,
+                                    source=source,
+                                    url=t.url,
+                                    title=t.title,
+                                    artists=list(t.artists or []),
+                                    quality=chosen_quality.get(source, ""),
+                                    pinned=pinned is not None,
+                                    auto=auto,
+                                )
+                            )
+                        added += 1
+                        if added_out is not None:
+                            added_out.append(t.source_id)
+                        break
         if added:
             self.wake()
         return added
+
+    def _retry_candidate(
+        self,
+        existing: list[Download],
+        retry: bool,
+        retry_source: str | None,
+    ) -> Download | None:
+        """The most recently updated failed/refused row a retry would re-queue."""
+        if not retry or not existing:
+            return None
+        retry_rows = (
+            [r for r in existing if r.source == retry_source.strip().lower()]
+            if retry_source
+            else existing
+        )
+        candidate = retry_rows[0] if retry_rows else None
+        if (
+            candidate is not None
+            and candidate.status in ("failed", *REFUSED_STATUSES)
+            and candidate.source in PROVIDERS
+        ):
+            return candidate
+        return None
+
+    async def _in_library(self, tracks: list[Track]) -> set[str]:
+        """Run the per-track library check concurrently (bounded) for many tracks."""
+        check = self.library_has
+        if check is None or not tracks:
+            return set()
+        sem = asyncio.Semaphore(LIBRARY_CHECK_CONCURRENCY)
+        found: set[str] = set()
+
+        async def one(t: Track) -> None:
+            async with sem:
+                try:
+                    if await check(t):
+                        found.add(t.source_id)
+                except Exception:
+                    log.warning("Library check failed; queueing %s anyway", t.title)
+
+        await asyncio.gather(*(one(t) for t in tracks))
+        return found
 
     async def choose_candidate(
         self, track_id: str, provider_id: str | None = None, *, skip: bool = False
