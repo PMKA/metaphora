@@ -267,6 +267,12 @@ def test_api_cancel_one_queued_row_and_clear_queue(tmp_path: Path) -> None:
     with _login_app(tmp_path) as client:  # type: ignore[attr-defined]
         csrf = str(setup_and_login(client)["csrf_token"])
         headers = {"X-CSRF-Token": csrf}
+        # Stop the background worker before seeding queued rows: it polls every
+        # 250 ms and would claim (and finish) a queued row before the cancel
+        # requests run, making the expected counts timing-dependent.
+        svc = client.app.state.services
+        assert client.portal is not None
+        client.portal.call(svc.downloader.stop)
         db_path = tmp_path / "metaphora.db"
         _insert_download(db_path, "t1", source="tidal", status="queued")
         _insert_download(db_path, "t1", source="spotify", status="queued")
