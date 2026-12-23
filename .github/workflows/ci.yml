@@ -20,7 +20,16 @@ jobs:
       - run: uv run ruff check src tests
       - run: uv run ruff format --check src tests
       - run: uv run mypy
-      - run: uv run pytest -q
+      - run: |
+          set +e
+          uv run pytest -q > pytest.log 2>&1
+          code=$?
+          cat pytest.log
+          if [ "$code" -ne 0 ]; then
+            while IFS= read -r line; do echo "::error ::${line}"; done < <(grep -E "^(FAILED|ERROR) " pytest.log)
+            while IFS= read -r line; do echo "::error ::${line}"; done < <(tail -40 pytest.log | head -20)
+          fi
+          exit "$code"
 
   ui:
     runs-on: ubuntu-latest
