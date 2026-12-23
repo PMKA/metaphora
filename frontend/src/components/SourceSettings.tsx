@@ -13,12 +13,31 @@ function timeOf(iso: string | null): string {
   return d.toLocaleString([], { hour: "2-digit", minute: "2-digit", day: "numeric", month: "short" });
 }
 
+function pauseText(s: SourceInfo): string {
+  const when = timeOf(s.paused_until) || "later";
+  if (s.pause_reason === "rate_limit") return `Rate-limited until ${when}`;
+  if (s.pause_reason === "manual") return `Paused by you until ${when}`;
+  return `Paused until ${when}`;
+}
+
+function pauseDetail(s: SourceInfo): string {
+  if (s.pause_reason === "rate_limit") {
+    return "Automatic back-off after a throttle; resumes by itself.";
+  }
+  if (s.pause_reason === "manual") {
+    return "Paused by hand; queued downloads wait until you resume.";
+  }
+  return "Paused by an older global setting; queued downloads wait until you resume.";
+}
+
 function stateTitle(s: SourceInfo): string {
   switch (s.state) {
     case "ready":
       return "Logged in";
     case "rate_limited":
-      return `Rate-limited until ${timeOf(s.paused_until) || "later"}`;
+      return pauseText(s);
+    case "paused":
+      return pauseText(s);
     case "expired":
       return "Session expired";
     case "not_signed_in":
@@ -34,7 +53,12 @@ function stateTitle(s: SourceInfo): string {
 
 function stateClass(s: SourceInfo): string {
   if (s.state === "ready") return "status-ok";
-  if (s.state === "rate_limited" || s.state === "expired" || s.state === "not_signed_in") {
+  if (
+    s.state === "rate_limited" ||
+    s.state === "paused" ||
+    s.state === "expired" ||
+    s.state === "not_signed_in"
+  ) {
     return "status-partial";
   }
   return "status-failed";
@@ -42,7 +66,12 @@ function stateClass(s: SourceInfo): string {
 
 function badgeClass(s: SourceInfo): string {
   if (s.state === "ready") return "badge ok";
-  if (s.state === "rate_limited" || s.state === "expired" || s.state === "not_signed_in") {
+  if (
+    s.state === "rate_limited" ||
+    s.state === "paused" ||
+    s.state === "expired" ||
+    s.state === "not_signed_in"
+  ) {
     return "badge warn";
   }
   return "badge bad";
@@ -151,6 +180,19 @@ export function SourceSettings({
     if (target < 0 || target >= next.length) return;
     [next[index], next[target]] = [next[target], next[index]];
     void update({ sources: next }, "order");
+  };
+
+  const resumeSource = async (source: string) => {
+    setMsg(null);
+    setBusy(`resume-${source}`);
+    try {
+      await api.resumeDownloads(source === "spotify" ? "spotify" : "tidal");
+      await onChanged();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(null);
+    }
   };
 
   const startTidalLogin = async () => {
@@ -342,8 +384,8 @@ export function SourceSettings({
                 <span className={stateClass(s)}>
                   {s.state === "ready"
                     ? s.detail || "Ready"
-                    : s.state === "rate_limited"
-                      ? `Paused until ${timeOf(s.paused_until)}`
+                    : s.state === "rate_limited" || s.state === "paused"
+                      ? pauseDetail(s)
                       : s.detail || stateTitle(s)}
                 </span>
                 {selected && (
@@ -393,6 +435,18 @@ export function SourceSettings({
               </p>
 
               <div className="source-login">
+                {s.state === "paused" && (
+                  <div className="row source-actions">
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={busy !== null}
+                      onClick={() => void resumeSource(s.name)}
+                    >
+                      {busy === `resume-${s.name}` ? "Resuming…" : `Resume ${s.label} downloads`}
+                    </button>
+                  </div>
+                )}
                 {s.login === "device_code" && (
                   <>
                     <div className="row source-actions">

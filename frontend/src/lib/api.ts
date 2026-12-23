@@ -270,6 +270,7 @@ export type TidalStatus = {
   enabled: boolean;
   healthy: boolean;
   paused_until: string | null;
+  pause_reason: string | null;
   configured: boolean;
   signed_in: boolean;
   expired: boolean;
@@ -288,6 +289,7 @@ export type SpotifyStatus = {
   enabled: boolean;
   healthy: boolean;
   paused_until: string | null;
+  pause_reason: string | null;
   configured?: boolean;
   signed_in?: boolean;
   detail?: string;
@@ -322,6 +324,7 @@ export type SourceInfo = {
   account: string | null;
   country: string | null;
   paused_until: string | null;
+  pause_reason: string | null;
   hourly_cap: number | null;
   expires_at: string | null;
   last_refreshed_at: string | null;
@@ -465,6 +468,8 @@ export type DownloadProgress = {
   paused_until: string | null;
   tidal_paused_until: string | null;
   spotify_paused_until: string | null;
+  tidal_pause_reason: string | null;
+  spotify_pause_reason: string | null;
   last_error: string;
   last_error_title: string | null;
   last_error_at: string | null;
@@ -475,6 +480,8 @@ export type PauseState = {
   paused_until: string | null;
   tidal_paused_until: string | null;
   spotify_paused_until: string | null;
+  tidal_pause_reason: string | null;
+  spotify_pause_reason: string | null;
 };
 
 export type AuthState = {
@@ -699,6 +706,14 @@ export const api = {
     call<{ started: boolean }>("POST", "/resolve", { track_ids: track_ids ?? null, force }),
   resolveStatus: () => call<ResolveStatus>("GET", "/resolve/status"),
   downloadProgress: () => call<DownloadProgress>("GET", "/downloads/progress"),
+  cancelDownload: (trackId: string, source: string) =>
+    call<{ cancelled: number }>(
+      "POST",
+      `/downloads/${encodeURIComponent(trackId)}/cancel`,
+      { source },
+    ),
+  cancelQueuedDownloads: () =>
+    call<{ cancelled: number }>("POST", "/downloads/cancel-queued"),
   pauseDownloads: (source: "tidal" | "spotify" | "all" = "all", minutes = 60) =>
     call<PauseState>("POST", "/downloads/pause", { source, minutes }),
   resumeDownloads: (source: "tidal" | "spotify" | "all" = "all") =>

@@ -168,6 +168,7 @@ class TidalStatusOut(BaseModel):
     enabled: bool
     healthy: bool
     paused_until: datetime | None = None
+    pause_reason: str | None = None
     configured: bool = False
     signed_in: bool = False
     expired: bool = False
@@ -186,6 +187,7 @@ class SpotifyStatusOut(BaseModel):
     enabled: bool
     healthy: bool
     paused_until: datetime | None = None
+    pause_reason: str | None = None
     configured: bool = False
     signed_in: bool = False
     detail: str = ""
@@ -222,6 +224,7 @@ class SourceOut(BaseModel):
     account: str | None = None
     country: str | None = None
     paused_until: datetime | None = None
+    pause_reason: str | None = None
     hourly_cap: int | None = None
     expires_at: datetime | None = None
     last_refreshed_at: datetime | None = None
@@ -541,6 +544,8 @@ class DownloadProgressOut(BaseModel):
     paused_until: datetime | None = None
     tidal_paused_until: datetime | None = None
     spotify_paused_until: datetime | None = None
+    tidal_pause_reason: str | None = None
+    spotify_pause_reason: str | None = None
     last_error: str = ""
     last_error_title: str | None = None
     last_error_at: datetime | None = None
@@ -560,6 +565,16 @@ class PauseOut(BaseModel):
     paused_until: datetime | None = None
     tidal_paused_until: datetime | None = None
     spotify_paused_until: datetime | None = None
+    tidal_pause_reason: str | None = None
+    spotify_pause_reason: str | None = None
+
+
+class CancelRowIn(BaseModel):
+    source: str
+
+
+class CancelOut(BaseModel):
+    cancelled: int
 
 
 class RunOut(BaseModel):

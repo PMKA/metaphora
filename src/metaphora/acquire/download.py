@@ -18,6 +18,7 @@ import shutil
 import sys
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -118,6 +119,20 @@ REFUSED_STATUSES = frozenset(
         "cancelled",
     }
 )
+PAUSE_MANUAL = "manual"
+PAUSE_RATE_LIMIT = "rate_limit"
+PAUSE_LEGACY = "legacy"
+CANCELLED_BY_USER = "cancelled by you"
+
+
+@dataclass(frozen=True)
+class PauseState:
+    """Why a source is paused and until when."""
+
+    until: datetime
+    reason: str  # manual | rate_limit | legacy
+
+
 LibraryCheck = Callable[[Track], Awaitable[bool]]
 
 
@@ -1154,8 +1169,8 @@ class Downloader:
 
     # -- pause state (per provider) ---------------------------------------------
 
-    async def paused_until(self, source: str = "spotify") -> datetime | None:
-        """When this provider's downloads resume, if it is paused."""
+    async def pause_state(self, source: str = "spotify") -> PauseState | None:
+        """When this provider resumes, why it is paused and which key holds it."""
         from metaphora.db.engine import DbKeyValueStore
 
         store = DbKeyValueStore(self.db, prefix="dl:")
@@ -1163,7 +1178,7 @@ class Downloader:
         if source == "spotify":
             keys.append("paused_until")  # legacy global pause key
         now = datetime.now(UTC)
-        latest: datetime | None = None
+        latest: PauseState | None = None
         for key in keys:
             raw = await store.get(key)
             if not raw:
@@ -1174,9 +1189,33 @@ class Downloader:
                 continue
             if until.tzinfo is None:
                 until = until.replace(tzinfo=UTC)
-            if until > now and (latest is None or until > latest):
-                latest = until
+            if until <= now or (latest is not None and until <= latest.until):
+                continue
+            if key == f"{source}:paused_until":
+                reason = await self._pause_reason(store, source)
+            else:
+                reason = PAUSE_LEGACY
+            latest = PauseState(until=until, reason=reason)
         return latest
+
+    async def _pause_reason(self, store: Any, source: str) -> str:
+        """Why the per-source pause key is set; infers it for keys written before reasons."""
+        explicit = await store.get(f"{source}:pause_reason")
+        if explicit in (PAUSE_MANUAL, PAUSE_RATE_LIMIT):
+            return str(explicit)
+        raw = await store.get(f"{source}:pause_streak")
+        if raw is None and source == "spotify":
+            raw = await store.get("pause_streak")
+        try:
+            streak = int(raw or 0)
+        except ValueError:
+            streak = 0
+        return PAUSE_RATE_LIMIT if streak > 0 else PAUSE_MANUAL
+
+    async def paused_until(self, source: str = "spotify") -> datetime | None:
+        """When this provider's downloads resume, if it is paused."""
+        state = await self.pause_state(source)
+        return state.until if state is not None else None
 
     async def _pause(self, source: str = "spotify") -> datetime:
         """Back off after a throttle: 15 min first, doubling on repeats (max 6 h)."""
@@ -1196,6 +1235,7 @@ class Downloader:
         seconds = min(self.DEFAULT_PAUSE * (2**streak), self.MAX_PAUSE)
         until = datetime.now(UTC) + timedelta(seconds=seconds)
         await store.set(f"{source}:paused_until", until.isoformat())
+        await store.set(f"{source}:pause_reason", PAUSE_RATE_LIMIT)
         await store.set(f"{source}:pause_streak", str(streak + 1))
         return until
 
@@ -1209,9 +1249,9 @@ class Downloader:
         current = await self.paused_until(source)
         if current is not None and current >= until:
             return current
-        await DbKeyValueStore(self.db, prefix="dl:").set(
-            f"{source}:paused_until", until.isoformat()
-        )
+        store = DbKeyValueStore(self.db, prefix="dl:")
+        await store.set(f"{source}:paused_until", until.isoformat())
+        await store.set(f"{source}:pause_reason", PAUSE_MANUAL)
         return until
 
     async def resume(self, source: str) -> None:
@@ -1222,10 +1262,32 @@ class Downloader:
             raise ValueError("Unknown download source")
         store = DbKeyValueStore(self.db, prefix="dl:")
         await store.set(f"{source}:paused_until", None)
+        await store.set(f"{source}:pause_reason", None)
         await store.set(f"{source}:pause_streak", None)
         if source == "spotify":
             await store.set("paused_until", None)
             await store.set("pause_streak", None)
+
+    async def cancel_queued(self, track_id: str | None = None, source: str | None = None) -> int:
+        """Cancel queued rows (never running jobs); rows stay for audit.
+
+        With no ``track_id`` every queued row is cancelled. Returns how many changed.
+        """
+        async with self._claim_lock:
+            async with self.db.session() as s:
+                stmt = select(Download).where(Download.status == "queued")
+                if track_id is not None:
+                    stmt = stmt.where(Download.source_id == track_id)
+                if source is not None:
+                    stmt = stmt.where(Download.source == source)
+                rows = list((await s.scalars(stmt)).all())
+                now = utcnow()
+                for row in rows:
+                    row.status = "cancelled"
+                    row.error = CANCELLED_BY_USER
+                    row.updated_at = now
+                    row.started_at = None
+            return len(rows)
 
     async def _hourly_used(self) -> int:
         since = utcnow() - timedelta(hours=1)
