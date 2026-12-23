@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 import httpx
@@ -34,6 +35,8 @@ from tests.tidal_helpers import (
     write_auth,
     write_script,
 )
+
+TIDDL_CRASH = Path(__file__).parent / "fixtures" / "tiddl_crash_no_release_date.txt"
 
 API_V1 = "https://api.tidal.com/v1"
 API_V2 = "https://openapi.tidal.com/v2"
@@ -498,10 +501,81 @@ async def test_api_token_never_logged(tmp_path: Path, caplog: pytest.LogCaptureF
 
 def test_error_classifiers() -> None:
     assert is_tidal_rate_limit("API Error: Too many requests, 429/0")
-    assert is_tidal_rate_limit("Abuse detected, 403/0")
+    assert is_tidal_rate_limit("API Error: Abuse detected, 403/0 (track/1)")
     assert not is_tidal_rate_limit("Auth Token is missing. Use `tiddl auth login`")
     assert is_tidal_auth_error("Auth Token is missing. Use `tiddl auth login`")
     assert is_tidal_auth_error("401 Unauthorized")
+
+
+def test_crash_traceback_is_not_a_rate_limit() -> None:
+    # Real tiddl 3.4.4 output for a track without a release date: the traceback
+    # prints source line 429 of tiddl's own code.
+    text = TIDDL_CRASH.read_text(encoding="utf-8")
+    assert re.search(r"\b429\b", text)
+    assert not is_tidal_rate_limit(text)
+    assert not is_tidal_auth_error(text)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "│   429 │   │   template=TEMPLATE or │",
+        "│ ❱ 403 │   │   retry_after = backoff(rate_limit) │",
+        '│   401 │   raise ApiError("API Error: Too many requests, 429/0") │',
+        '  File "client.py", line 429, in backoff',
+        "Error: Invalid isoformat string: 'None' (track/429)",
+        "ValueError: 403 is not a valid backoff",
+        "Downloaded Too Many Requests  16-bit, 44.1 kHz",
+        "Error Too Many Requests - Asset is not ready for playback",
+        "API Error: Track not found, 404/429 (track/429)",
+        "API Error: Not allowed for this track, 403/0 (track/1)",
+    ],
+)
+def test_incidental_numbers_and_words_are_not_a_rate_limit(line: str) -> None:
+    assert not is_tidal_rate_limit(f"Auth token expires in 0d 2h 46m\n{line}\nTotal downloads: 0")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "API Error: Too many requests, 429/0 (track/1)",
+        "ApiError: Slow down, 429/0",
+        # The token refresh itself was throttled.
+        "Error: 429 Client Error: Too Many Requests for url: "
+        "https://auth.tidal.com/v1/oauth2/token (track/1)",
+        # tiddl reports a refused stream request without its status and exits 0.
+        "Error Fake Song - Too many requests",
+        "Error Fake - Song - Abuse detected",
+        # An edge block page instead of an answer about the track.
+        "API Error: Response body does not contain valid json., 403/0 (track/1)",
+    ],
+)
+def test_statuses_reported_by_tiddl_are_a_rate_limit(line: str) -> None:
+    assert is_tidal_rate_limit(f"Auth token expires in 0d 2h 46m\n{line}\nTotal downloads: 0")
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("│    84 │   if res.status_code == 401: refresh_token() │", False),
+        ("Downloaded Unauthorized  16-bit, 44.1 kHz", False),
+        ("Error Unauthorized - Asset is not ready for playback", False),
+        ("Can't stream Unauthorized (1)", False),
+        ("Error: [Errno 2] No such file: '/x/A - Unauthorized.flac' (track/1)", False),
+        ("FileNotFoundError: [Errno 2] No such file: '/x/Refresh Token.flac'", False),
+        ("Exists A - Authentication", False),
+        ("KeyError: 401", False),
+        ("AssertionError: Refresh Token is missing. Use `tiddl auth login`", True),
+        # What tiddl prints when Tidal refuses the token refresh.
+        ("Error: 400 Client Error:  for url: https://auth.tidal.com/v1/oauth2/token", True),
+        ("Error: 503 Server Error:  for url: https://auth.tidal.com/v1/oauth2/token", False),
+        ("Error: 429 Client Error:  for url: https://auth.tidal.com/v1/oauth2/token", False),
+        ("API Error: The token has expired, 401/11003 (track/1)", True),
+        ("Error Fake Song - The token has expired", True),
+    ],
+)
+def test_auth_error_needs_a_tiddl_message(line: str, expected: bool) -> None:
+    assert is_tidal_auth_error(line) is expected
 
 
 # -- resolver (matcher reuse) -------------------------------------------------------
@@ -1228,6 +1302,40 @@ async def test_fetcher_classifies_rate_limit_and_cant_stream(tmp_path: Path) -> 
     result2 = await fetcher2.download(track, match, "high", tmp_path / "stage2")
     assert result2.status == "not_streamable"
     await fetcher2.close()
+
+
+async def test_fetcher_crash_after_download_fails_only_that_track(tmp_path: Path) -> None:
+    fetcher, _ = make_fetcher(tmp_path, f"cat '{TIDDL_CRASH}'\nexit 1\n")
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1"))
+    result = await fetcher.download(make_track(), match, "high", tmp_path / "stage")
+    assert result.status == "failed"
+    assert result.reason == "ValueError: Invalid isoformat string: 'None'"
+    await fetcher.close()
+
+
+async def test_fetcher_reads_coloured_output(tmp_path: Path) -> None:
+    # FORCE_COLOR and friends make tiddl emit colour codes even into a pipe.
+    script = "printf '\\033[31mAPI Error:\\033[0m Too many requests, 429/0 (track/1)\\n'\nexit 1\n"
+    fetcher, _ = make_fetcher(tmp_path, script)
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1"))
+    result = await fetcher.download(make_track(), match, "high", tmp_path / "stage")
+    assert result.status == "rate_limited"
+    assert result.reason == "API Error: Too many requests, 429/0 (track/1)"
+    await fetcher.close()
+
+
+async def test_fetcher_refused_stream_request_is_a_rate_limit(tmp_path: Path) -> None:
+    # tiddl wraps its messages at the terminal width, which would split this one.
+    script = (
+        'echo "Error A Long Title - Too many requests" | fold -s -w "${COLUMNS:-24}"\n'
+        "echo 'Total downloads: 0'\n"
+    )
+    fetcher, _ = make_fetcher(tmp_path, script)
+    match = TidalMatch("1", "isrc", 100.0, tidal_track("1"))
+    result = await fetcher.download(make_track(), match, "high", tmp_path / "stage")
+    assert result.status == "rate_limited"
+    assert result.reason == "Error A Long Title - Too many requests"
+    await fetcher.close()
 
 
 async def test_fetcher_cover_failure_is_best_effort(tmp_path: Path) -> None:

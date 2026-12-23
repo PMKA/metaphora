@@ -1,0 +1,64 @@
+Auth token expires in 0d 2h 46m
+Error: Invalid isoformat string: 'None' (track/104106201)
+╭───────────────────── Traceback (most recent call last) ──────────────────────╮
+│ /opt/tiddl/lib/python3.13/site-packages/tiddl/cli/commands/down              │
+│ load/__init__.py:738 in wrapper                                              │
+│                                                                              │
+│   735 │   │   │                                                              │
+│   736 │   │   │   async def wrapper(r: TidalResource):                       │
+│   737 │   │   │   │   try:                                                   │
+│ ❱ 738 │   │   │   │   │   await handle_resource(r)                           │
+│   739 │   │   │   │   except ApiError as e:                                  │
+│   740 │   │   │   │   │   ctx.obj.console.print(f"[red]API Error:[/] {e}     │
+│       ({r})")                                                                │
+│   741 │   │   │   │   │   if RAISE_ERRORS:                                   │
+│                                                                              │
+│ /opt/tiddl/lib/python3.13/site-packages/tiddl/cli/commands/down              │
+│ load/__init__.py:426 in handle_resource                                      │
+│                                                                              │
+│   423 │   │   │   │   │   if album.cover and (CONFIG.metadata.cover or       │
+│       save_cover):                                                           │
+│   424 │   │   │   │   │   │   cover = Cover(album.cover,                     │
+│       size=CONFIG.cover.size)                                                │
+│   425 │   │   │   │   │                                                      │
+│ ❱ 426 │   │   │   │   │   await handle_item(                                 │
+│   427 │   │   │   │   │   │   item=track,                                    │
+│   428 │   │   │   │   │   │   file_path=format_template(                     │
+│   429 │   │   │   │   │   │   │   template=TEMPLATE or                       │
+│       CONFIG.templates.track,                                                │
+│                                                                              │
+│ /opt/tiddl/lib/python3.13/site-packages/tiddl/cli/commands/down              │
+│ load/__init__.py:285 in handle_item                                          │
+│                                                                              │
+│   282 │   │   │   │   │   │                                                  │
+│   283 │   │   │   │   │   │   write_lrc_file(item, lyrics_subtitles,         │
+│       download_path)                                                         │
+│   284 │   │   │   │   │   │                                                  │
+│ ❱ 285 │   │   │   │   │   │   add_track_metadata(                            │
+│   286 │   │   │   │   │   │   │   path=download_path,                        │
+│   287 │   │   │   │   │   │   │   track=item,                                │
+│   288 │   │   │   │   │   │   │   lyrics=lyrics_subtitles,                   │
+│                                                                              │
+│ /opt/tiddl/lib/python3.13/site-packages/tiddl/core/metadata/tra              │
+│ ck.py:206 in add_track_metadata                                              │
+│                                                                              │
+│   203 │   ext = path.suffix.lower()                                          │
+│   204 │                                                                      │
+│   205 │   if ext == ".flac":                                                 │
+│ ❱ 206 │   │   add_flac_metadata(path, metadata)                              │
+│   207 │   elif ext == ".m4a":                                                │
+│   208 │   │   add_m4a_metadata(path, metadata)                               │
+│   209 │   else:                                                              │
+│                                                                              │
+│ /opt/tiddl/lib/python3.13/site-packages/tiddl/core/metadata/tra              │
+│ ck.py:51 in add_flac_metadata                                                │
+│                                                                              │
+│    48 │   │   mutagen.add_picture(picture)                                   │
+│    49 │                                                                      │
+│    50 │   if metadata.date:                                                  │
+│ ❱  51 │   │   date = datetime.fromisoformat(metadata.date)                   │
+│    52 │   else:                                                              │
+│    53 │   │   date = None                                                    │
+│    54                                                                        │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ValueError: Invalid isoformat string: 'None'

@@ -25,7 +25,7 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -67,17 +67,37 @@ RESOLVER_VERSION = 1
 # Tidal bitrates used only for a progress-bar estimate; the real size is read from disk.
 _ESTIMATE_BITRATE = {"high": 1_411_200, "max": 4_608_000}
 
-_RATE_RE = re.compile(
-    r"too\s*many\s*requests|rate[\s_-]*limit|abuse|backoff|\b429\b|\b403\b|retry[\s-]*after",
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Lines rich draws around and inside a traceback.
+_BOX_CHARS = ("╭", "│", "╰", "─")
+# The only places tiddl reports what Tidal answered:
+#   "API Error: <message>, <status>/<sub status> (track/<id>)" and "ApiError: ..."
+#   "Error <title> - <message>" when the stream request is refused (no status, exit 0)
+_API_ERROR_RE = re.compile(
+    r"^(?:API Error|(?:\w+\.)*ApiError): (?P<message>.*), (?P<status>\d{3})/[^\s/]*(?: \(.*\))?$"
+)
+_STREAM_ERROR_RE = re.compile(r"^Error .* - (?P<message>.+)$")
+_THROTTLE_MESSAGE_RE = re.compile(r"too\s*many\s*requests|rate[\s_-]*limit|abuse", re.IGNORECASE)
+# A 403 without a JSON body is an edge block page, not an answer about the track.
+_BLOCK_PAGE_RE = re.compile(r"does not contain valid json", re.IGNORECASE)
+#   "Error: <status> Client Error: ... for url: ..." when the token refresh is refused
+_AUTH_HTTP_RE = re.compile(
+    r"^(?:Error|(?:\w+\.)*HTTPError): (?P<status>\d{3}) Client Error: .*"
+    r"for url: https://auth\.tidal\.com/"
+)
+# tiddl's own complaints about its login, and Tidal's wording inside a reported message.
+_LOGIN_RE = re.compile(
+    r"^(?:(?:Error|AssertionError): )?(?:(?:Auth|Refresh) Token is missing|Not logged in|"
+    r"401 Unauthori[sz]ed)",
     re.IGNORECASE,
 )
-_AUTH_RE = re.compile(
-    r"auth\s+token\s+is\s+missing|not\s+logged\s+in|unauthori[sz]ed|invalid[_\s]?grant|"
-    r"\b401\b|token\s*(?:has\s*)?expired|expired\s*token|refresh[\s_-]*token|authentication",
+_AUTH_MESSAGE_RE = re.compile(
+    r"unauthori[sz]ed|invalid[_\s]?grant|token\s*(?:has\s*)?expired|expired\s*token|"
+    r"refresh[\s_-]*token|authentication",
     re.IGNORECASE,
 )
 _UNAVAILABLE_RE = re.compile(
-    r"can'?t\s*stream|not\s+available|unavailable|does\s+not\s+exist|track\s+not\s+found|\b404\b",
+    r"can'?t\s*stream|not\s+available|unavailable|does\s+not\s+exist|track\s+not\s+found",
     re.IGNORECASE,
 )
 _NOT_STREAMABLE_RE = re.compile(
@@ -87,20 +107,77 @@ _NOT_STREAMABLE_RE = re.compile(
 )
 
 
+def _tiddl_messages(text: str) -> Iterator[tuple[str, int | None]]:
+    """Each message in tiddl's output with the HTTP status it reports, if any.
+
+    Traceback frames quote source code and line numbers, and progress lines quote
+    track titles. Neither says anything about what Tidal answered, so both are left out.
+    """
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith((*_BOX_CHARS, "Downloaded ", "Skipping ")):
+            continue
+        if line.startswith("Can't stream "):
+            yield "Can't stream", None
+        elif match := _API_ERROR_RE.match(line):
+            yield match["message"], int(match["status"])
+        elif match := _STREAM_ERROR_RE.match(line):
+            yield match["message"], None
+        else:
+            yield line, None
+
+
 def is_tidal_not_streamable(text: str) -> bool:
-    return bool(_NOT_STREAMABLE_RE.search(text))
+    return any(_NOT_STREAMABLE_RE.search(message) for message, _ in _tiddl_messages(text))
 
 
 def is_tidal_rate_limit(text: str) -> bool:
-    return bool(_RATE_RE.search(text)) and not is_tidal_auth_error(text)
+    """True only when tiddl reports that Tidal itself throttled a request."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if match := _AUTH_HTTP_RE.match(line):
+            if match["status"] == "429":
+                return True
+        elif match := _API_ERROR_RE.match(line):
+            message, status = match["message"], match["status"]
+            if status == "429":
+                return True
+            if status == "403" and (
+                _THROTTLE_MESSAGE_RE.search(message) or _BLOCK_PAGE_RE.search(message)
+            ):
+                return True
+        elif (match := _STREAM_ERROR_RE.match(line)) and _THROTTLE_MESSAGE_RE.search(
+            match["message"]
+        ):
+            return True
+    return False
 
 
 def is_tidal_auth_error(text: str) -> bool:
-    return bool(_AUTH_RE.search(text))
+    """True only when tiddl reports that the Tidal login itself is not accepted.
+
+    This pauses the whole source too, so it is as strict as ``is_tidal_rate_limit``.
+    """
+    for raw in text.splitlines():
+        line = raw.strip()
+        if _LOGIN_RE.match(line):
+            return True
+        if match := _AUTH_HTTP_RE.match(line):
+            if match["status"] in ("400", "401"):
+                return True
+        elif match := _API_ERROR_RE.match(line):
+            if match["status"] == "401" or _AUTH_MESSAGE_RE.search(match["message"]):
+                return True
+        elif (match := _STREAM_ERROR_RE.match(line)) and _AUTH_MESSAGE_RE.search(match["message"]):
+            return True
+    return False
 
 
 def is_tidal_unavailable(text: str) -> bool:
-    return bool(_UNAVAILABLE_RE.search(text))
+    return any(
+        status == 404 or _UNAVAILABLE_RE.search(message)
+        for message, status in _tiddl_messages(text)
+    )
 
 
 class TidalError(RuntimeError):
@@ -1763,6 +1840,8 @@ class TidalFetcher:
         ]
         env = dict(os.environ)
         env["TIDDL_PATH"] = str(home)
+        # tiddl wraps its output at the terminal width; keep each message on one line.
+        env["COLUMNS"] = "1000"
         env.update(_proxy_env(self.settings.download_proxy))
         log.info("Tidal download %s (track %s, %s)", track.title, match.provider_id, quality)
         try:
@@ -1783,7 +1862,7 @@ class TidalFetcher:
                 raw = await stdout.readline()
                 if not raw:
                     return
-                line = raw.decode(errors="replace").strip()
+                line = _ANSI_RE.sub("", raw.decode(errors="replace")).strip()
                 if line:
                     lines.append(line)
 
@@ -1828,7 +1907,9 @@ class TidalFetcher:
         if produced is None:
             detail = self._last_detail(lines) or "tiddl finished but produced no file"
             if is_tidal_rate_limit(text):
-                return TidalDownload("rate_limited", detail)
+                return TidalDownload(
+                    "rate_limited", self._first_line(text, is_tidal_rate_limit) or detail
+                )
             if is_tidal_auth_error(text):
                 return TidalDownload("auth_error", detail)
             if is_tidal_not_streamable(text) or "can't stream" in text.casefold():
@@ -1860,9 +1941,13 @@ class TidalFetcher:
 
     def _classify_failure(self, text: str, detail: str) -> TidalDownload:
         if is_tidal_auth_error(text):
-            return TidalDownload("auth_error", self._first_match(text, _AUTH_RE) or detail)
+            return TidalDownload(
+                "auth_error", self._first_line(text, is_tidal_auth_error) or detail
+            )
         if is_tidal_rate_limit(text):
-            return TidalDownload("rate_limited", self._first_match(text, _RATE_RE) or detail)
+            return TidalDownload(
+                "rate_limited", self._first_line(text, is_tidal_rate_limit) or detail
+            )
         if is_tidal_not_streamable(text):
             return TidalDownload(
                 "not_streamable", "Tidal won't stream this track — licensed elsewhere"
@@ -1872,15 +1957,15 @@ class TidalFetcher:
         return TidalDownload("failed", detail)
 
     @staticmethod
-    def _first_match(text: str, pattern: re.Pattern[str]) -> str | None:
+    def _first_line(text: str, matches: Callable[[str], bool]) -> str | None:
         for line in text.splitlines():
-            if pattern.search(line):
+            if matches(line):
                 return line.strip()[:300]
         return None
 
     @staticmethod
     def _last_detail(lines: list[str]) -> str:
-        useful = [line for line in lines if not line.startswith(("╭", "│", "╰", "─"))]
+        useful = [line for line in lines if not line.startswith(_BOX_CHARS)]
         return str(useful[-1])[:500] if useful else ""
 
     @staticmethod
