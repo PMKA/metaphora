@@ -202,6 +202,50 @@ async def test_tidal_no_flac_falls_back_to_spotify(tmp_path: Path, db: Database)
     await fetcher.close()
 
 
+async def test_crashing_track_does_not_pause_tidal(tmp_path: Path, db: Database) -> None:
+    """One track that always crashes tiddl fails alone; the rows behind it still run."""
+    await add_track(db, make_track("t1", isrc="ISRCBAD", duration_ms=100))
+    await add_track(db, make_track("t2", isrc="ISRCGOOD", duration_ms=100))
+    source = make_tagged_flac(tmp_path / "src.flac", isrc="ISRCGOOD")
+    crash = Path(__file__).parent / "fixtures" / "tiddl_crash_no_release_date.txt"
+    attempts = tmp_path / "attempts"
+    dl, _settings, fetcher = await make_env(
+        db,
+        tmp_path,
+        api=FakeApi(
+            by_isrc={
+                "ISRCBAD": [tidal_track("666", duration_s=0, isrc="ISRCBAD")],
+                "ISRCGOOD": [tidal_track("777", duration_s=0, isrc="ISRCGOOD")],
+            }
+        ),
+        tiddl_body=(
+            'case "$*" in\n'
+            f"  *track/666*) echo x >> '{attempts}'; cat '{crash}'; exit 1 ;;\n"
+            f"  *) cp '{source}' \"$dir/Fake Artist - Fake Song.flac\" ;;\n"
+            "esac\n"
+        ),
+    )
+    # Tidal only: no other source can take the failing row off the queue.
+    await dl.set_source_order(["tidal"])
+    await dl.set_source_mode("single")
+    # Three rounds: retrying the bad row never parks the source either.
+    for _ in range(3):
+        assert await dl.enqueue(["t1"]) == 1
+        await dl.start()
+        failed = await wait_for(db, "t1", "failed", source="tidal")
+        assert "Invalid isoformat string" in failed.error
+        assert await dl.paused_until("tidal") is None
+        await dl.stop()
+    assert len(attempts.read_text().split()) == 3
+    assert await DbKeyValueStore(db, prefix="dl:").get("tidal:pause_streak") is None
+
+    assert await dl.enqueue(["t2"]) == 1
+    await dl.start()
+    await wait_for(db, "t2", "done", source="tidal")
+    await dl.stop()
+    await fetcher.close()
+
+
 async def test_tidal_rate_limit_pauses_tidal_and_falls_back(tmp_path: Path, db: Database) -> None:
     await add_track(db, make_track("t1", isrc="SPOTIFYISRC", duration_ms=100))
     dl, _settings, fetcher = await make_env(
