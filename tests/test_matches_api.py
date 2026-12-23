@@ -174,7 +174,9 @@ def test_preview_writes_resolve_store_and_matches_api_lists_filters(tmp_path: Pa
         _add_to_playlist(db_path, "p1", "t1", 0)
         _add_to_playlist(db_path, "p2", "t2", 0)
         _insert_resolution(db_path, "t3", tidal_id="999", tidal_title="x")
-        _insert_download(db_path, "t4", status="queued", provider_id="444")
+        # "running", not "queued": the live worker never picks a running job up again, so t4
+        # stays a stable duplicate_job (the worker would otherwise resolve it and add a row).
+        _insert_download(db_path, "t4", status="running", provider_id="444")
 
         preview = client.post(
             "/api/downloads/preview",
@@ -182,6 +184,9 @@ def test_preview_writes_resolve_store_and_matches_api_lists_filters(tmp_path: Pa
             headers=headers,
         )
         assert preview.status_code == 200, preview.text
+        # The app's worker is live: it would resolve a "queued" t4 at any moment and add a
+        # resolve_results row, racing the assertions below. Give it time to prove t4 is left alone.
+        time.sleep(0.5)
 
         con = sqlite3.connect(db_path)
         try:
