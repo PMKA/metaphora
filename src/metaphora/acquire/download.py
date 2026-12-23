@@ -3,8 +3,9 @@
 Jobs live in the ``downloads`` table keyed by ``(source_id, source)``. Files land
 in the import inbox, so the existing importer tags and files them and the next
 sync slots them into playlists. Provider order and enable flags are configurable;
-each provider has its own pause keys, and Tidal is paced to one download at a
-time with a minimum gap and an hourly soft cap.
+each provider has its own pause keys, and Tidal runs a configurable number of
+concurrent downloads within the worker pool, with a minimum gap between starts
+and an hourly soft cap that is shared by every Tidal worker.
 """
 
 from __future__ import annotations
@@ -225,8 +226,10 @@ class Downloader:
         self._waking = asyncio.Event()
         self._stop = asyncio.Event()
         self._claim_lock = asyncio.Lock()
+        self._pause_lock = asyncio.Lock()
+        self._match_lock = asyncio.Lock()
         self._claimed_files: set[str] = set()
-        self._tidal_busy = False
+        self._tidal_inflight = 0
         self._last_tidal_started: datetime | None = None
 
     # -- availability ---------------------------------------------------------
@@ -493,7 +496,7 @@ class Downloader:
         if not self.enabled:
             return
         self._stop.clear()
-        self._tidal_busy = False
+        self._tidal_inflight = 0
         self._last_tidal_started = None
         # Jobs left "running" by a restart never finished; put them back in the queue.
         async with self.db.session() as s:
@@ -1348,23 +1351,26 @@ class Downloader:
         """Back off after a throttle: 15 min first, doubling on repeats (max 6 h)."""
         from metaphora.db.engine import DbKeyValueStore
 
-        store = DbKeyValueStore(self.db, prefix="dl:")
-        current = await self.paused_until(source)
-        if current is not None:
-            return current  # several workers hit the same throttle together: one pause
-        try:
-            raw = await store.get(f"{source}:pause_streak")
-            if raw is None and source == "spotify":
-                raw = await store.get("pause_streak")
-            streak = int(raw or 0)
-        except ValueError:
-            streak = 0
-        seconds = min(self.DEFAULT_PAUSE * (2**streak), self.MAX_PAUSE)
-        until = datetime.now(UTC) + timedelta(seconds=seconds)
-        await store.set(f"{source}:paused_until", until.isoformat())
-        await store.set(f"{source}:pause_reason", PAUSE_RATE_LIMIT)
-        await store.set(f"{source}:pause_streak", str(streak + 1))
-        return until
+        # Serialised so several workers hitting the same throttle together see the
+        # pause the first one wrote and advance the streak only once.
+        async with self._pause_lock:
+            store = DbKeyValueStore(self.db, prefix="dl:")
+            current = await self.paused_until(source)
+            if current is not None:
+                return current  # several workers hit the same throttle together: one pause
+            try:
+                raw = await store.get(f"{source}:pause_streak")
+                if raw is None and source == "spotify":
+                    raw = await store.get("pause_streak")
+                streak = int(raw or 0)
+            except ValueError:
+                streak = 0
+            seconds = min(self.DEFAULT_PAUSE * (2**streak), self.MAX_PAUSE)
+            until = datetime.now(UTC) + timedelta(seconds=seconds)
+            await store.set(f"{source}:paused_until", until.isoformat())
+            await store.set(f"{source}:pause_reason", PAUSE_RATE_LIMIT)
+            await store.set(f"{source}:pause_streak", str(streak + 1))
+            return until
 
     async def pause(self, source: str, minutes: int) -> datetime:
         """Pause one provider's queue for ``minutes`` (never shortens an existing pause)."""
@@ -1449,6 +1455,23 @@ class Downloader:
             "workers", str(max(1, min(self.MAX_WORKERS, workers)))
         )
 
+    async def current_tidal_concurrency(self) -> int:
+        from metaphora.db.engine import DbKeyValueStore
+
+        stored = await DbKeyValueStore(self.db, prefix="dl:").get("tidal_concurrency")
+        try:
+            value = int(stored) if stored is not None else self.settings.tidal_concurrency
+        except ValueError:
+            value = self.settings.tidal_concurrency
+        return max(1, min(self.MAX_WORKERS, value))
+
+    async def set_tidal_concurrency(self, workers: int) -> None:
+        from metaphora.db.engine import DbKeyValueStore
+
+        await DbKeyValueStore(self.db, prefix="dl:").set(
+            "tidal_concurrency", str(max(1, min(self.MAX_WORKERS, workers)))
+        )
+
     async def current_auto_limit(self) -> int:
         from metaphora.db.engine import DbKeyValueStore
 
@@ -1529,7 +1552,7 @@ class Downloader:
                 await self._finish(job, "failed", error=f"{exc.__class__.__name__}: {exc}")
             finally:
                 if job.source == "tidal":
-                    self._tidal_busy = False
+                    self._tidal_inflight = max(0, self._tidal_inflight - 1)
             gap = self.settings.download_gap_seconds
             if gap > 0:
                 await asyncio.sleep(gap)
@@ -1555,6 +1578,7 @@ class Downloader:
                     ).all()
                 )
                 now = utcnow()
+                tidal_limit: int | None = None
                 for row in rows:
                     if row.album_group_id is not None and row.album_group_id in paused_groups:
                         continue
@@ -1574,11 +1598,15 @@ class Downloader:
                     if source not in eligible:
                         continue
                     if source == "tidal":
-                        if self._tidal_busy or not self._tidal_gap_elapsed(now):
+                        if tidal_limit is None:
+                            tidal_limit = await self.current_tidal_concurrency()
+                        if self._tidal_inflight >= tidal_limit:
+                            continue
+                        if not self._tidal_gap_elapsed(now):
                             continue
                         if await self.tidal_cap_reached():
                             continue
-                        self._tidal_busy = True
+                        self._tidal_inflight += 1
                         self._last_tidal_started = now
                     row.status, row.updated_at, row.started_at = "running", now, now
                     row.bytes_done, row.bytes_total_est, row.bitrate = 0, None, None
@@ -1739,10 +1767,10 @@ class Downloader:
                     until.astimezone().strftime("%H:%M"),
                     exc,
                 )
-                await self._finish_and_fallback(
+                await self._throttled(
                     job,
-                    "rate_limited",
                     "Tidal is rate limiting requests — paused; trying the next source",
+                    "Paused: Tidal is rate limiting requests — will retry.",
                 )
                 return
             except TidalUnauthorized as exc:
@@ -1775,10 +1803,10 @@ class Downloader:
                     until.astimezone().strftime("%H:%M"),
                     exc,
                 )
-                await self._finish_and_fallback(
+                await self._throttled(
                     job,
-                    "rate_limited",
                     "Tidal is rate limiting requests — paused; trying the next source",
+                    "Paused: Tidal is rate limiting requests — will retry.",
                 )
                 return
             except TidalUnauthorized as exc:
@@ -1836,10 +1864,10 @@ class Downloader:
                     until.astimezone().strftime("%H:%M"),
                     exc,
                 )
-                await self._finish_and_fallback(
+                await self._throttled(
                     job,
-                    "rate_limited",
                     "Tidal is rate limiting requests — paused; trying the next source",
+                    "Paused: Tidal is rate limiting requests — will retry.",
                 )
                 return False
             except TidalUnauthorized as exc:
@@ -1898,20 +1926,27 @@ class Downloader:
             )
 
         for _attempt in range(10):
-            duplicate = await self._other_tidal_row(job, match.provider_id)
+            # Check and claim the Tidal id together, so two workers that resolved
+            # different source tracks to one Tidal track cannot both download it.
+            async with self._match_lock:
+                duplicate = await self._other_tidal_row(job, match.provider_id)
+                if duplicate is None:
+                    await self._update_match(
+                        job,
+                        provider_id=match.provider_id,
+                        matched_by=match.method,
+                        score=match.score,
+                        label=match.label,
+                    )
             if duplicate is not None:
                 await self._finish(
                     job, "skipped", error=f"Same Tidal track as {duplicate} ({match.provider_id})"
                 )
                 return
-
-            await self._update_match(
-                job,
-                provider_id=match.provider_id,
-                matched_by=match.method,
-                score=match.score,
-                label=match.label,
-            )
+            # A sibling may have been throttled while this job was resolving.
+            if await self.paused_until("tidal") is not None:
+                await self._requeue(job, "Tidal is paused; waiting to resume")
+                return
             try:
                 result = await tidal.download(track, match, quality, staging, on_progress)
             except Exception as exc:
@@ -1961,10 +1996,10 @@ class Downloader:
                     until.astimezone().strftime("%H:%M"),
                     result.reason,
                 )
-                await self._finish_and_fallback(
+                await self._throttled(
                     job,
-                    "rate_limited",
                     "Tidal is rate limiting downloads — paused; trying the next source",
+                    "Paused: Tidal is rate limiting downloads — will retry.",
                 )
                 return
             if result.status == "auth_error":
@@ -2113,6 +2148,21 @@ class Downloader:
         await self._finish(job, status, error=error[:500])
         if not job.pinned:
             await self.enqueue_fallback(job.source_id, job.source or "spotify")
+
+    async def _throttled(self, job: Download, message: str, note: str) -> None:
+        """After a throttle: settle or fall back, and keep the job queued if nothing can.
+
+        Without a fallback source (single-source mode or a pinned job) the row would
+        otherwise stay refused as ``rate_limited`` for good; requeue it so it runs
+        once the source's pause expires.
+        """
+        source = job.source or "spotify"
+        await self._finish(job, "rate_limited", error=message[:500])
+        fallback = False
+        if not job.pinned:
+            fallback = await self.enqueue_fallback(job.source_id, source)
+        if not fallback:
+            await self._requeue(job, note)
 
     async def _requeue(self, job: Download, note: str) -> None:
         async with self.db.session() as s:

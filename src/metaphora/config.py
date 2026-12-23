@@ -169,7 +169,16 @@ class Settings(BaseSettings):
         default=100, ge=0, description="Soft cap on Tidal download attempts per hour."
     )
     tidal_gap_seconds: float = Field(
-        default=5.0, ge=0, le=300, description="Minimum gap between Tidal download jobs."
+        default=5.0, ge=0, le=300, description="Minimum gap between Tidal download starts."
+    )
+    tidal_concurrency: int = Field(
+        default=2,
+        ge=1,
+        le=3,
+        description=(
+            "Concurrent Tidal (tiddl) download jobs, within the worker pool; the hourly "
+            "cap and gap stay Tidal-wide."
+        ),
     )
 
     # Missing tracks

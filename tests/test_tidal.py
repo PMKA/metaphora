@@ -1151,7 +1151,8 @@ async def test_fetcher_happy_path_tags_verify_and_progress(tmp_path: Path) -> No
     assert args[args.index("url") + 1] == "https://tidal.com/track/49841214"
     assert "{item.artist} - {item.title}" in args
     env = env_file.read_text()
-    assert f"TIDDL_PATH={tmp_path / 'tiddl'}" in env
+    # Each download runs in its own tiddl home (linked to the shared session files).
+    assert f"TIDDL_PATH={tmp_path / 'stage.tiddl'}" in env
     assert "HTTPS_PROXY=http://10.0.0.5:8888" in env
     await fetcher.close()
 

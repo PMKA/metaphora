@@ -35,7 +35,7 @@ SOURCE_SPECS: tuple[SourceSpec, ...] = (
     SourceSpec(
         name="tidal",
         label="Tidal",
-        description="FLAC through the tiddl CLI (one job at a time, hourly cap).",
+        description="FLAC through the tiddl CLI (configurable concurrency, hourly cap).",
         login_kind="device_code",
         default_quality="high",
     ),

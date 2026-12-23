@@ -258,6 +258,7 @@ class DownloadSettingsOut(BaseModel):
     tidal_enabled: bool = True
     tidal_quality: str = "high"
     tidal_hourly_cap: int = 100
+    tidal_concurrency: int = 2
     album_mode: str = "ask"
     tidal: TidalStatusOut
     spotify: SpotifyStatusOut
@@ -275,6 +276,7 @@ class DownloadSettingsIn(BaseModel):
     spotify_enabled: bool | None = None
     tidal_enabled: bool | None = None
     tidal_quality: Literal["high", "max"] | None = None
+    tidal_concurrency: int | None = Field(default=None, ge=1, le=3)
     album_mode: Literal["song_only", "ask", "whole_album"] | None = None
 
 

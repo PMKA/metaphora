@@ -142,7 +142,8 @@ All settings are environment variables with the `METAPHORA_` prefix (or lines in
 | `TIDDL_PATH` | `$TIDDL_PATH`, else `{DATA_DIR}/tiddl` | tiddl config dir (`auth.json`, `config.toml`) |
 | `TIDAL_COUNTRY` | session country | Override the Tidal country code |
 | `TIDAL_HOURLY_CAP` | `100` | Soft cap on Tidal download attempts per hour |
-| `TIDAL_GAP_SECONDS` | `5` | Minimum gap between Tidal download jobs (one Tidal job at a time) |
+| `TIDAL_GAP_SECONDS` | `5` | Minimum gap between Tidal download starts |
+| `TIDAL_CONCURRENCY` | `2` | Concurrent Tidal downloads within the worker pool (`1`–`3`); the gap and hourly cap stay Tidal-wide |
 | `DOWNLOAD_PROXY` | | Proxy passed to tiddl as `HTTPS_PROXY` and used for Tidal API calls |
 | `LIDARR_URL` / `LIDARR_API_KEY` / `LIDARR_ROOT_FOLDER` | | Optional Lidarr hand-off |
 | `DATA_DIR` | `/data` | Database location |

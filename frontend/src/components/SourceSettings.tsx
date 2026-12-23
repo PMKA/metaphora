@@ -354,12 +354,25 @@ export function SourceSettings({
         {enabled.length === 0 && (
           <p className="status-partial">No source is enabled; nothing will be queued.</p>
         )}
-        {dl.tidal_hourly_cap > 0 && (
-          <p className="dim source-note">
-            Tidal runs one download at a time with a gap and a cap of {dl.tidal_hourly_cap} per
-            hour.
-          </p>
-        )}
+        <p className="dim source-note">
+          Tidal runs{" "}
+          <select
+            className="field"
+            aria-label="Tidal downloads at a time"
+            value={dl.tidal_concurrency}
+            disabled={busy !== null}
+            onChange={(e) => void update({ tidal_concurrency: Number(e.target.value) }, "tidal-concurrency")}
+          >
+            {[1, 2, 3].map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>{" "}
+          download{dl.tidal_concurrency === 1 ? "" : "s"} at a time (within the worker pool) with
+          a gap between starts
+          {dl.tidal_hourly_cap > 0 ? ` and a cap of ${dl.tidal_hourly_cap} per hour` : ""}.
+        </p>
         {msg && <p className={msg.ok ? "status-ok" : "status-failed"}>{msg.text}</p>}
       </div>
 

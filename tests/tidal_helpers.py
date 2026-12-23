@@ -148,6 +148,10 @@ class FakeApi:
     async def ping(self) -> None:
         self.calls.append("ping")
 
+    async def ensure_fresh(self, within: float = 900.0) -> bool:
+        self.calls.append("ensure_fresh")
+        return True
+
     async def subscription(self) -> dict[str, Any]:
         self.calls.append("subscription")
         if self.subscription_error is not None:
