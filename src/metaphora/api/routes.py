@@ -19,7 +19,7 @@ from metaphora.acquire.albums import (
     compute_album_info,
     plan_albums,
 )
-from metaphora.acquire.download import REFUSED_STATUSES, Downloader
+from metaphora.acquire.download import REFUSED_STATUSES, Downloader, PauseState
 from metaphora.acquire.lidarr import LidarrError
 from metaphora.acquire.links import store_links
 from metaphora.acquire.resolve_store import (
@@ -1022,6 +1022,16 @@ async def cancel_album_group(group_id: int, svc: Svc) -> S.AlbumGroupOut:
     return await _one_album_group(svc, group_id)
 
 
+def _pause_detail(state: PauseState) -> str:
+    """Plain wording for a paused source: only a throttle says rate-limited."""
+    until = state.until.isoformat()
+    if state.reason == "rate_limit":
+        return f"Rate-limited until {until}"
+    if state.reason == "manual":
+        return f"Paused by you until {until}"
+    return f"Paused until {until}"
+
+
 async def _source_entries(
     svc: Services,
 ) -> tuple[list[S.SourceOut], str, str | None]:
@@ -1061,8 +1071,8 @@ async def _source_entries(
             return s.download_quality
         return spec.default_quality if spec else ""
 
-    async def paused_of(name: str) -> datetime | None:
-        return await dl.paused_until(name) if dl else None
+    async def pause_of(name: str) -> PauseState | None:
+        return await dl.pause_state(name) if dl else None
 
     out: list[S.SourceOut] = []
     for position, name in enumerate(order):
@@ -1071,7 +1081,9 @@ async def _source_entries(
             continue
         enabled = await enabled_of(name)
         quality = await quality_of(name)
-        paused_dt = await paused_of(name)
+        pause = await pause_of(name)
+        paused_dt = pause.until if pause is not None else None
+        pause_reason = pause.reason if pause is not None else None
         allowed = mode == "fallback" or name == single
         base = S.SourceOut(
             name=name,
@@ -1103,11 +1115,12 @@ async def _source_entries(
             if not options:
                 options = declared_qualities("tidal")
             verified = any(option.available is not None for option in options)
-            ready = status.status == "ready" and paused_dt is None
-            state = "rate_limited" if paused_dt is not None else status.status
+            ready = status.status == "ready" and pause is None
+            state = status.status
             detail = status.detail
-            if paused_dt is not None:
-                detail = f"Rate-limited until {paused_dt.isoformat()}"
+            if pause is not None:
+                state = "rate_limited" if pause.reason == "rate_limit" else "paused"
+                detail = _pause_detail(pause)
             out.append(
                 base.model_copy(
                     update={
@@ -1132,6 +1145,7 @@ async def _source_entries(
                         "account": status.account,
                         "country": status.country,
                         "paused_until": paused_dt,
+                        "pause_reason": pause_reason,
                         "hourly_cap": s.tidal_hourly_cap,
                         "expires_at": status.expires_at,
                         "last_refreshed_at": status.last_refreshed_at,
@@ -1149,11 +1163,9 @@ async def _source_entries(
                 state, detail = "not_configured", "Set the Spotify app client ID and connect"
             elif not connected:
                 state, detail = "not_signed_in", "Not connected — sign in with Spotify in Setup"
-            elif paused_dt is not None:
-                state, detail = (
-                    "rate_limited",
-                    f"Rate-limited until {paused_dt.isoformat()}",
-                )
+            elif pause is not None:
+                state = "rate_limited" if pause.reason == "rate_limit" else "paused"
+                detail = _pause_detail(pause)
             elif not binary_ok:
                 state, detail = "missing_binary", "spotify-lossless binary not found"
             else:
@@ -1181,6 +1193,7 @@ async def _source_entries(
                         "detail": detail,
                         "account": None,
                         "paused_until": paused_dt,
+                        "pause_reason": pause_reason,
                     }
                 )
             )
@@ -1247,6 +1260,23 @@ async def choose_download_candidate(
     return {"queued": 0 if body.skip else 1}
 
 
+@router.post("/downloads/cancel-queued", response_model=S.CancelOut)
+async def cancel_queued_downloads(svc: Svc) -> S.CancelOut:
+    """Cancel every queued row (running jobs finish); rows stay for audit."""
+    dl = _downloader(svc)
+    return S.CancelOut(cancelled=await dl.cancel_queued())
+
+
+@router.post("/downloads/{track_id}/cancel", response_model=S.CancelOut)
+async def cancel_download_row(track_id: str, body: S.CancelRowIn, svc: Svc) -> S.CancelOut:
+    """Cancel one queued row (never a running job); the row stays for audit."""
+    dl = _downloader(svc)
+    cancelled = await dl.cancel_queued(track_id, body.source)
+    if cancelled == 0:
+        raise HTTPException(404, "No queued download for this row")
+    return S.CancelOut(cancelled=cancelled)
+
+
 @router.get("/downloads/sources", response_model=S.DownloadSourcesOut)
 async def download_sources(svc: Svc) -> S.DownloadSourcesOut:
     source_list, mode, single = await _source_entries(svc)
@@ -1274,6 +1304,7 @@ async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
         enabled=tidal_enabled,
         healthy=tidal.ready if tidal else False,
         paused_until=tidal_paused,
+        pause_reason=tidal.pause_reason if tidal else None,
         configured=tidal.configured if tidal else False,
         signed_in=tidal.signed_in if tidal else False,
         expired=tidal.expired if tidal else False,
@@ -1291,6 +1322,7 @@ async def download_settings(svc: Svc) -> S.DownloadSettingsOut:
         enabled=spotify_enabled,
         healthy=spotify_healthy and spotify_paused is None,
         paused_until=spotify_paused,
+        pause_reason=spotify.pause_reason if spotify else None,
         configured=spotify.configured if spotify else False,
         signed_in=spotify.signed_in if spotify else False,
         detail=spotify.detail if spotify else "",
@@ -1643,14 +1675,16 @@ def _sources_for(source: str) -> list[str]:
 
 async def _pause_out(svc: Services) -> S.PauseOut:
     dl = svc.downloader
-    tidal = await dl.paused_until("tidal") if dl else None
-    spotify = await dl.paused_until("spotify") if dl else None
-    times = [p for p in (tidal, spotify) if p is not None]
+    tidal = await dl.pause_state("tidal") if dl else None
+    spotify = await dl.pause_state("spotify") if dl else None
+    times = [p.until for p in (tidal, spotify) if p is not None]
     return S.PauseOut(
         paused=bool(times),
         paused_until=max(times) if times else None,
-        tidal_paused_until=tidal,
-        spotify_paused_until=spotify,
+        tidal_paused_until=tidal.until if tidal else None,
+        spotify_paused_until=spotify.until if spotify else None,
+        tidal_pause_reason=tidal.reason if tidal else None,
+        spotify_pause_reason=spotify.reason if spotify else None,
     )
 
 
@@ -1712,6 +1746,8 @@ async def download_progress(svc: Svc) -> S.DownloadProgressOut:
         paused_until=pause.paused_until,
         tidal_paused_until=pause.tidal_paused_until,
         spotify_paused_until=pause.spotify_paused_until,
+        tidal_pause_reason=pause.tidal_pause_reason,
+        spotify_pause_reason=pause.spotify_pause_reason,
         last_error=last_error_row.error if last_error_row else "",
         last_error_title=last_error_row.title if last_error_row else None,
         last_error_at=last_error_row.updated_at if last_error_row else None,

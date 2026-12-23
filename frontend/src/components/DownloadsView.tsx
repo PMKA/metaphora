@@ -206,12 +206,17 @@ function BatchPanel({
   busy,
   onPause,
   onResume,
+  clearBusy,
+  onClearQueue,
 }: {
   p: DownloadProgress | undefined;
   busy: boolean;
   onPause: () => void;
   onResume: () => void;
+  clearBusy: boolean;
+  onClearQueue: () => void;
 }) {
+  const [confirmClear, setConfirmClear] = useState(false);
   if (!p) return null;
   const remaining = p.queued + p.running;
   const settled = p.done + p.failed + p.refused + p.skipped;
@@ -225,6 +230,16 @@ function BatchPanel({
           <h2 className="batch-title">Batch progress</h2>
         </div>
         <div className="batch-controls">
+          {p.queued > 0 && !confirmClear && (
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || clearBusy}
+              onClick={() => setConfirmClear(true)}
+            >
+              Clear queue <span className="btn-count">{p.queued}</span>
+            </button>
+          )}
           {p.paused ? (
             <button type="button" className="btn primary" disabled={busy} onClick={onResume}>
               Resume downloads
@@ -236,6 +251,29 @@ function BatchPanel({
           )}
         </div>
       </div>
+
+      {confirmClear && (
+        <div className="confirm-bar" role="group" aria-label="Confirm clearing the queue">
+          <span>
+            Cancel <b>{p.queued}</b> queued download{p.queued === 1 ? "" : "s"}? Running downloads
+            finish; cancelled rows stay in the list.
+          </span>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={clearBusy}
+            onClick={() => {
+              setConfirmClear(false);
+              onClearQueue();
+            }}
+          >
+            Confirm cancel {p.queued} queued
+          </button>
+          <button type="button" className="btn quiet" onClick={() => setConfirmClear(false)}>
+            Keep queue
+          </button>
+        </div>
+      )}
 
       {p.paused && (
         <p className="callout warn">
@@ -404,8 +442,13 @@ export function DownloadsView() {
   const [groupBusy, setGroupBusy] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
   const [pauseError, setPauseError] = useState<string | null>(null);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [pendingCancel, setPendingCancel] = useState<DownloadJob | null>(null);
   const tidalPaused = dlSettings.data?.tidal?.paused_until ?? null;
   const spotifyPaused = dlSettings.data?.spotify?.paused_until ?? null;
+  const tidalPauseReason = dlSettings.data?.tidal?.pause_reason ?? null;
+  const spotifyPauseReason = dlSettings.data?.spotify?.pause_reason ?? null;
   const list = jobs.data ?? [];
   const active = list.filter((j) => j.status === "queued" || j.status === "running").length;
 
@@ -420,7 +463,8 @@ export function DownloadsView() {
     job.status === "no_match" ||
     job.status === "no_flac" ||
     job.status === "rate_limited" ||
-    job.status === "blocked";
+    job.status === "blocked" ||
+    (job.status === "cancelled" && job.album_group_id == null);
 
   const groupAction = async (fn: (id: number) => Promise<AlbumGroup>, id: number) => {
     setGroupBusy(true);
@@ -445,6 +489,39 @@ export function DownloadsView() {
       setPauseError(e instanceof Error ? e.message : String(e));
     } finally {
       setPauseBusy(false);
+    }
+  };
+
+  const reloadAfterCancel = async () => {
+    await jobs.reload();
+    await progress.reload();
+    await albumGroups.reload();
+  };
+
+  const cancelRow = async (job: DownloadJob) => {
+    setCancelBusy(true);
+    setCancelError(null);
+    try {
+      await api.cancelDownload(job.id, job.source);
+      setPendingCancel(null);
+      await reloadAfterCancel();
+    } catch (e) {
+      setCancelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
+  const clearQueue = async () => {
+    setCancelBusy(true);
+    setCancelError(null);
+    try {
+      await api.cancelQueuedDownloads();
+      await reloadAfterCancel();
+    } catch (e) {
+      setCancelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCancelBusy(false);
     }
   };
 
@@ -485,27 +562,99 @@ export function DownloadsView() {
             </div>
           </header>
 
-          <BatchPanel p={progress.data} busy={pauseBusy} onPause={() => void pause()} onResume={() => void resume()} />
+          <BatchPanel
+            p={progress.data}
+            busy={pauseBusy}
+            onPause={() => void pause()}
+            onResume={() => void resume()}
+            clearBusy={cancelBusy}
+            onClearQueue={() => void clearQueue()}
+          />
           {pauseError && (
             <p className="callout bad" role="alert">
               {pauseError}
             </p>
+          )}
+          {cancelError && (
+            <p className="callout bad" role="alert">
+              {cancelError}
+            </p>
+          )}
+          {pendingCancel && (
+            <div
+              className="confirm-bar"
+              role="group"
+              aria-label="Confirm cancelling a queued download"
+            >
+              <span>
+                Cancel <b>1</b> queued download: {pendingCancel.title} (
+                {sourceLabel(pendingCancel.source)})? Running jobs are not touched and the row stays
+                as Cancelled.
+              </span>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={cancelBusy}
+                onClick={() => void cancelRow(pendingCancel)}
+              >
+                Confirm cancel 1 queued
+              </button>
+              <button
+                type="button"
+                className="btn quiet"
+                onClick={() => setPendingCancel(null)}
+              >
+                Keep it
+              </button>
+            </div>
           )}
 
           {(tidalPaused || spotifyPaused) && !progress.data?.paused && (
             <div className="panel">
               {tidalPaused && (
                 <p className="callout warn">
-                  Tidal is rate limiting downloads. Tidal jobs are paused and resume about{" "}
-                  {new Date(tidalPaused).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}; Spotify
-                  jobs (when enabled) keep running.
+                  {tidalPauseReason === "rate_limit" ? (
+                    <>
+                      Tidal is rate limiting downloads. Tidal jobs are paused and resume about{" "}
+                      {new Date(tidalPaused).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                      ; Spotify jobs (when enabled) keep running.
+                    </>
+                  ) : (
+                    <>
+                      Tidal is paused{tidalPauseReason === "manual" ? " by you" : ""} until{" "}
+                      {new Date(tidalPaused).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                      ; Tidal jobs wait. Spotify jobs (when enabled) keep running.
+                    </>
+                  )}
                 </p>
               )}
               {spotifyPaused && (
                 <p className="callout warn">
-                  Spotify is throttling downloads. Spotify jobs are paused and resume about{" "}
-                  {new Date(spotifyPaused).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}; nothing
-                  is lost.
+                  {spotifyPauseReason === "rate_limit" ? (
+                    <>
+                      Spotify is throttling downloads. Spotify jobs are paused and resume about{" "}
+                      {new Date(spotifyPaused).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                      ; nothing is lost.
+                    </>
+                  ) : (
+                    <>
+                      Spotify is paused{spotifyPauseReason === "manual" ? " by you" : ""} until{" "}
+                      {new Date(spotifyPaused).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                      ; Spotify jobs wait until you resume.
+                    </>
+                  )}
                 </p>
               )}
             </div>
@@ -592,6 +741,15 @@ export function DownloadsView() {
                       {retryable(j) && (
                         <button type="button" className="linkish" onClick={() => void retry(j)}>
                           retry
+                        </button>
+                      )}
+                      {j.status === "queued" && (
+                        <button
+                          type="button"
+                          className="linkish"
+                          onClick={() => setPendingCancel(j)}
+                        >
+                          cancel
                         </button>
                       )}
                     </td>
