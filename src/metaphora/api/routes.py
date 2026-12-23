@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import secrets
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from urllib.parse import parse_qs, urlparse
@@ -19,7 +20,13 @@ from metaphora.acquire.albums import (
     compute_album_info,
     plan_albums,
 )
-from metaphora.acquire.download import REFUSED_STATUSES, Downloader, PauseState
+from metaphora.acquire.download import (
+    LIBRARY_CHECK_INLINE_MAX,
+    REFUSED_STATUSES,
+    Downloader,
+    PauseState,
+)
+from metaphora.acquire.enqueue_jobs import EnqueueJob
 from metaphora.acquire.lidarr import LidarrError
 from metaphora.acquire.links import store_links
 from metaphora.acquire.resolve_store import (
@@ -68,6 +75,9 @@ from metaphora.services import Services
 from metaphora.sources.spotify import NotConnected, SpotifySource
 
 log = logging.getLogger(__name__)
+# More tracks than this are queued in the background and the POST answers at once.
+ASYNC_ENQUEUE_MIN = 100
+
 router = APIRouter(prefix="/api")
 _background: set[asyncio.Task[object]] = set()
 
@@ -855,6 +865,23 @@ async def _queue_block(svc: Services) -> tuple[str, datetime | None, list[str]]:
     return "paused", max(paused.values()), list(paused)
 
 
+@router.get("/downloads/enqueue/{job_id}", response_model=S.EnqueueJobOut)
+async def enqueue_status(job_id: str, svc: Svc) -> S.EnqueueJobOut:
+    """Progress of a background bulk enqueue started by POST /api/downloads."""
+    job = _downloader(svc).enqueue_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Unknown queue run (the server may have restarted)")
+    return S.EnqueueJobOut(
+        job_id=job.id,
+        status=job.status,
+        total=job.total,
+        processed=job.processed,
+        queued=job.queued,
+        error=job.error,
+        result=S.DownloadQueueOut(**job.result) if job.status == "done" else None,
+    )
+
+
 @router.post("/downloads", status_code=202)
 async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> S.DownloadQueueOut:
     dl = _downloader(svc)
@@ -905,6 +932,48 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> S.DownloadQueueO
         include_albums = True
     if include_albums:
         await _album_preconditions(svc, dl)
+    # Big lists are queued in the background so no proxy timeout can bite; small ones
+    # answer inline with the final counts. The per-track library check is a Navidrome
+    # round trip each, so it only runs inline for small lists (the worker repeats it).
+    check_library = len(ids) <= LIBRARY_CHECK_INLINE_MAX
+    if len(ids) <= ASYNC_ENQUEUE_MIN:
+        return await _run_enqueue(
+            svc, dl, body, ids, include_albums=include_albums, check_library=check_library
+        )
+
+    async def runner(job: EnqueueJob) -> dict[str, object]:
+        def progress(processed: int, added: int) -> None:
+            job.processed, job.queued = processed, added
+
+        try:
+            out = await _run_enqueue(
+                svc,
+                dl,
+                body,
+                ids,
+                include_albums=include_albums,
+                check_library=check_library,
+                progress=progress,
+            )
+        except HTTPException as exc:
+            raise RuntimeError(str(exc.detail)) from exc
+        job.processed, job.queued = len(ids), out.queued
+        return out.model_dump(mode="json")
+
+    job = dl.enqueue_jobs.start(len(ids), runner)
+    return S.DownloadQueueOut(queued=0, job_id=job.id, total=job.total)
+
+
+async def _run_enqueue(
+    svc: Services,
+    dl: Downloader,
+    body: S.DownloadRequest,
+    ids: list[str],
+    *,
+    include_albums: bool,
+    check_library: bool,
+    progress: Callable[[int, int], None] | None = None,
+) -> S.DownloadQueueOut:
     try:
         queued = await dl.enqueue(
             ids,
@@ -912,6 +981,8 @@ async def queue_downloads(body: S.DownloadRequest, svc: Svc) -> S.DownloadQueueO
             retry=body.retry,
             retry_source=body.source if body.retry else None,
             pinned_source=body.source if not body.retry else None,
+            check_library=check_library,
+            progress=progress,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
