@@ -64,6 +64,14 @@ export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; re
       <div className="body single">
         <main className="main">
           <div className="page">
+            {ready && (
+              <AddByLink
+                onAdded={(added) => {
+                  lists.setData([added]);
+                  setSelected(added.id);
+                }}
+              />
+            )}
             <State
               kind="empty"
               title="No playlists yet"

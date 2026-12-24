@@ -87,9 +87,45 @@ def test_parse_embed_reads_name_owner_cover_and_tracks() -> None:
     assert first.url == "https://open.spotify.com/track/2yc61Nbwi0fHPscKqf5VZm"
 
 
-def test_parse_embed_keeps_the_page_session_token_out() -> None:
-    # The fixture is the page's playlist data only; the parser never needs the page's token.
+def test_fixture_holds_playlist_data_only() -> None:
+    # The saved page is trimmed to the playlist; the page's anonymous session token is not kept.
     assert "accessToken" not in FIXTURE.read_text()
+
+
+def _page(entity: str) -> str:
+    return (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        '{"props":{"pageProps":{"state":{"data":{"entity":' + entity + "}}}}}</script>"
+    )
+
+
+@pytest.mark.parametrize(
+    "cover",
+    [
+        '"x"',
+        "[]",
+        '{"sources": "x"}',
+        '{"sources": [{"url": 5}, "junk", {"url": "http://i.scdn.co/a"}]}',
+        '{"sources": [{"url": "https://evil.example/a.jpg"}]}',
+        '{"sources": [{"url": "https://i.scdn.co/a", "width": "big", "height": null}]}',
+    ],
+)
+def test_parse_embed_survives_odd_cover_shapes(cover: str) -> None:
+    pl = parse_embed(
+        _page(
+            '{"type":"playlist","title":"P","coverArt":' + cover + ',"trackList":'
+            '[{"uri":"spotify:track:abc","title":"T"}]}'
+        ),
+        PID,
+    )
+    assert len(pl.tracks) == 1
+    assert pl.summary.image_url in (None, "https://i.scdn.co/a")
+
+
+def test_parse_embed_same_title_twice_gets_distinct_ids() -> None:
+    item = '{"title":"Same","subtitle":"X"}'
+    pl = parse_embed(_page('{"type":"playlist","trackList":[' + item + "," + item + "]}"), PID)
+    assert len({t.source_id for t in pl.tracks}) == 2
 
 
 @pytest.mark.parametrize(
@@ -180,8 +216,9 @@ async def test_lookup_falls_back_to_the_embed_page_when_the_api_says_404() -> No
 
 
 @respx.mock
-async def test_get_playlist_falls_back_to_embed_when_items_is_404() -> None:
-    items = respx.get(f"{API}/playlists/{PID}/items").mock(return_value=httpx.Response(404))
+@pytest.mark.parametrize("status", [403, 404])
+async def test_get_playlist_falls_back_to_embed_when_items_is_refused(status: int) -> None:
+    items = respx.get(f"{API}/playlists/{PID}/items").mock(return_value=httpx.Response(status))
     respx.get(EMBED).mock(return_value=httpx.Response(200, text=FIXTURE.read_text()))
     summary = SourcePlaylistSummary(PID, "GTAVI Radio: The Vault", "", "Spotify", False, 21)
     async with httpx.AsyncClient() as http:
@@ -331,6 +368,20 @@ async def test_add_playlist_unknown_to_spotify_stores_nothing(db: Database) -> N
     with pytest.raises(PlaylistUnavailable):
         await engine.add_playlist(PID)
     assert await _rows(db) == []
+
+
+async def test_re_adding_clears_a_stale_error(db: Database) -> None:
+    source = LinkSource()
+    source.hidden[PID] = _vault()
+    engine = SyncEngine(db, source, FakeTarget([]))
+    await engine.add_playlist(PID)
+    async with db.session() as s:
+        row = await s.get(Playlist, PID)
+        assert row is not None
+        row.status, row.error = "error", "boom"
+    await engine.add_playlist(PID)
+    (row,) = await _rows(db)
+    assert row.status == "new" and row.error is None
 
 
 async def test_added_playlist_syncs_like_any_other(db: Database) -> None:

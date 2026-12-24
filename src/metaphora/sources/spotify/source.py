@@ -168,7 +168,8 @@ class SpotifySource:
         me = await self.me()
         params = {"market": self.market} if self.market else None
         try:
-            return self._summary_from_api(await self._get(f"/playlists/{playlist_id}", params), me)
+            data = await self._get(f"/playlists/{playlist_id}", params)
+            return self._summary_from_api(data, me)
         except PlaylistUnavailable:
             log.info("Spotify API would not show playlist %s; trying the public page", playlist_id)
         try:
@@ -181,15 +182,18 @@ class SpotifySource:
     async def get_playlist(self, summary: SourcePlaylistSummary) -> SourcePlaylist:
         try:
             return await self._get_playlist_api(summary)
-        except PlaylistUnavailable as exc:
+        except PlaylistUnavailable:
             if summary.source_id == LIKED_ID:
                 raise
             # Spotify-made playlists answer 404 on /items; their public page still lists them.
             log.info("Spotify API would not list %s; trying the public page", summary.source_id)
             try:
                 embedded = await self._embed(summary.source_id)
-            except EmbedUnavailable:
-                raise exc from None
+            except EmbedUnavailable as embed_exc:
+                raise PlaylistUnavailable(
+                    "Spotify won't list this playlist's tracks (it may be private or removed). "
+                    f"({embed_exc})"
+                ) from None
             return SourcePlaylist(summary, embedded.tracks, embedded.skipped)
 
     async def _get_playlist_api(self, summary: SourcePlaylistSummary) -> SourcePlaylist:

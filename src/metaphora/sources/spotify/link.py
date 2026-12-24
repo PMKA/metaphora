@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from metaphora.core.models import SourcePlaylist, SourcePlaylistSummary, SourceTrack
 
@@ -75,7 +76,8 @@ def _track(item: Any, index: int) -> SourceTrack | None:
         track_id, url = m.group(1), f"https://open.spotify.com/track/{m.group(1)}"
     else:
         # No usable id: derive a stable one so a refresh keeps the same track row.
-        digest = hashlib.sha1(f"{title}|{'|'.join(artists)}".encode()).hexdigest()[:22]
+        key = f"{index}|{title}|{'|'.join(artists)}"
+        digest = hashlib.sha1(key.encode()).hexdigest()[:22]
         track_id, url = f"embed:{digest}", None
     duration = item.get("duration")
     return SourceTrack(
@@ -87,14 +89,28 @@ def _track(item: Any, index: int) -> SourceTrack | None:
     )
 
 
+def _size(source: dict[str, Any]) -> int:
+    w, h = source.get("width"), source.get("height")
+    return w * h if isinstance(w, int) and isinstance(h, int) else 0
+
+
 def _cover(entity: dict[str, Any]) -> str | None:
-    sources = (entity.get("coverArt") or {}).get("sources") or []
+    art = entity.get("coverArt")
+    sources = art.get("sources") if isinstance(art, dict) else None
+    if not isinstance(sources, list):
+        return None
     urls = [s for s in sources if isinstance(s, dict) and isinstance(s.get("url"), str)]
+    # Only Spotify's own image hosts: the URL comes from a page we do not control.
+    urls = [s for s in urls if _is_spotify_image(s["url"])]
     if not urls:
         return None
-    best = max(urls, key=lambda s: (s.get("width") or 0) * (s.get("height") or 0))
-    url: str = best["url"]
-    return url if url.startswith("https://") else None
+    url: str = max(urls, key=_size)["url"]
+    return url
+
+
+def _is_spotify_image(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return url.startswith("https://") and host.endswith((".scdn.co", ".spotifycdn.com"))
 
 
 def parse_embed(html: str, playlist_id: str) -> SourcePlaylist:

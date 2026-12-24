@@ -272,6 +272,9 @@ class SyncEngine:
                 summary.image_url,
             )
             row.manual = row.enabled = row.present = True
+            row.snapshot = summary.snapshot
+            if row.status == "error":
+                row.status, row.error = "new", None
             if row.status != "synced" or row.total == 0:
                 row.total = summary.track_count
         return summary
