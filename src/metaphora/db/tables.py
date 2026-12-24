@@ -61,6 +61,9 @@ class Playlist(Base):
     last_synced_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     # True when a sync discovered this playlist while auto-follow was on.
     auto_followed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # True when the user added it by pasting a link. A sync of the account's own playlists
+    # neither marks such a playlist gone nor drops it from the run.
+    manual: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
 
 class PlaylistTrack(Base):

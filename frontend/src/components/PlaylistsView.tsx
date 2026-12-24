@@ -64,6 +64,14 @@ export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; re
       <div className="body single">
         <main className="main">
           <div className="page">
+            {ready && (
+              <AddByLink
+                onAdded={(added) => {
+                  lists.setData([added]);
+                  setSelected(added.id);
+                }}
+              />
+            )}
             <State
               kind="empty"
               title="No playlists yet"
@@ -125,6 +133,13 @@ export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; re
           </button>
         </div>
         <input className="filter" placeholder="Filter" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <AddByLink
+          onAdded={(added) => {
+            lists.setData(all.some((x) => x.id === added.id) ? all.map((x) => (x.id === added.id ? added : x)) : [...all, added]);
+            setFilter("");
+            setSelected(added.id);
+          }}
+        />
         <ul className="pl-list" role="listbox">
           {shown.map((p) => (
             <PlaylistRow key={p.id} p={p} selected={p.id === current?.id} onSelect={() => setSelected(p.id)} />
@@ -145,6 +160,43 @@ export function PlaylistsView({ syncing, ready, onSync }: { syncing: boolean; re
         )}
       </main>
     </div>
+  );
+}
+
+function AddByLink({ onAdded }: { onAdded: (p: Playlist) => void }) {
+  const [link, setLink] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <form
+      className="add-link"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!link.trim() || busy) return;
+        setBusy(true);
+        setError(null);
+        try {
+          onAdded(await api.addPlaylist(link.trim()));
+          setLink("");
+        } catch (err) {
+          setError(friendlyError(err instanceof Error ? err.message : String(err)));
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <input
+        className="filter"
+        placeholder="Add a Spotify playlist link"
+        aria-label="Spotify playlist link"
+        value={link}
+        onChange={(e) => setLink(e.target.value)}
+      />
+      <button className="btn quiet" disabled={busy || !link.trim()}>
+        {busy ? "Adding…" : "Add"}
+      </button>
+      {error && <div className="pl-meta" role="alert">{error}</div>}
+    </form>
   );
 }
 

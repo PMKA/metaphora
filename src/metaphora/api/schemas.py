@@ -71,10 +71,15 @@ class PlaylistOut(BaseModel):
     synced_at: datetime | None
     target_id: str | None
     auto_followed: bool = False
+    manual: bool = False
 
 
 class PlaylistPatch(BaseModel):
     enabled: bool
+
+
+class PlaylistAdd(BaseModel):
+    link: str = Field(min_length=1, max_length=500)
 
 
 class StoreLink(BaseModel):
