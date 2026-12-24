@@ -16,6 +16,12 @@ from metaphora.core.http import HttpError, request, retry_after_seconds
 from metaphora.core.models import SourcePlaylist, SourcePlaylistSummary, SourceTrack
 from metaphora.core.plugins import PluginStatus
 from metaphora.sources.spotify.auth import NotConnected, SpotifyAuth
+from metaphora.sources.spotify.link import (
+    EMBED_URL,
+    EmbedUnavailable,
+    parse_embed,
+    parse_playlist_ref,
+)
 
 log = logging.getLogger(__name__)
 
@@ -117,25 +123,76 @@ class SpotifySource:
                 )
             )
         async for p in self._paged("/me/playlists", {"limit": 50}):
-            owner = p.get("owner") or {}
-            counts = p.get("items") or p.get("tracks") or {}
-            images = p.get("images") or []
-            out.append(
-                SourcePlaylistSummary(
-                    source_id=p["id"],
-                    name=p.get("name") or "Untitled",
-                    description=p.get("description") or "",
-                    owner=owner.get("display_name") or owner.get("id") or "",
-                    owned_by_user=owner.get("id") == me.get("id"),
-                    track_count=int(counts.get("total") or 0),
-                    snapshot=p.get("snapshot_id"),
-                    image_url=images[0]["url"] if images else None,
-                    url=(p.get("external_urls") or {}).get("spotify"),
-                )
-            )
+            out.append(self._summary_from_api(p, me))
         return out
 
+    @staticmethod
+    def _summary_from_api(p: dict[str, Any], me: dict[str, Any]) -> SourcePlaylistSummary:
+        owner = p.get("owner") or {}
+        counts = p.get("items") or p.get("tracks") or {}
+        images = p.get("images") or []
+        return SourcePlaylistSummary(
+            source_id=p["id"],
+            name=p.get("name") or "Untitled",
+            description=p.get("description") or "",
+            owner=owner.get("display_name") or owner.get("id") or "",
+            owned_by_user=owner.get("id") == me.get("id"),
+            track_count=int(counts.get("total") or 0),
+            snapshot=p.get("snapshot_id"),
+            image_url=images[0]["url"] if images else None,
+            url=(p.get("external_urls") or {}).get("spotify"),
+        )
+
+    async def _embed(self, playlist_id: str) -> SourcePlaylist:
+        """Read a playlist from Spotify's public embed page (no sign-in)."""
+        try:
+            resp = await request(
+                self._http, "GET", EMBED_URL.format(id=playlist_id), attempts=2, max_wait=5.0
+            )
+        except HttpError as exc:
+            raise EmbedUnavailable(
+                f"Spotify's public playlist page could not be read: {exc}"
+            ) from exc
+        if resp.status_code != 200:
+            raise EmbedUnavailable(f"Spotify's public playlist page answered {resp.status_code}.")
+        return parse_embed(resp.text, playlist_id)
+
+    async def lookup_playlist(self, ref: str) -> SourcePlaylistSummary:
+        """Summary of any playlist from a pasted link, whether or not the user follows it.
+
+        Tries the API first (name, owner, cover, count); a playlist the API will not show
+        is read from the public embed page instead. Raises InvalidPlaylistLink for text that
+        is not a playlist link and PlaylistUnavailable when neither source can see it.
+        """
+        playlist_id = parse_playlist_ref(ref)
+        me = await self.me()
+        params = {"market": self.market} if self.market else None
+        try:
+            return self._summary_from_api(await self._get(f"/playlists/{playlist_id}", params), me)
+        except PlaylistUnavailable:
+            log.info("Spotify API would not show playlist %s; trying the public page", playlist_id)
+        try:
+            return (await self._embed(playlist_id)).summary
+        except EmbedUnavailable as exc:
+            raise PlaylistUnavailable(
+                f"Spotify won't show that playlist: it may be private or removed. ({exc})"
+            ) from exc
+
     async def get_playlist(self, summary: SourcePlaylistSummary) -> SourcePlaylist:
+        try:
+            return await self._get_playlist_api(summary)
+        except PlaylistUnavailable as exc:
+            if summary.source_id == LIKED_ID:
+                raise
+            # Spotify-made playlists answer 404 on /items; their public page still lists them.
+            log.info("Spotify API would not list %s; trying the public page", summary.source_id)
+            try:
+                embedded = await self._embed(summary.source_id)
+            except EmbedUnavailable:
+                raise exc from None
+            return SourcePlaylist(summary, embedded.tracks, embedded.skipped)
+
+    async def _get_playlist_api(self, summary: SourcePlaylistSummary) -> SourcePlaylist:
         playlist = SourcePlaylist(summary)
         params: dict[str, Any] = {"limit": 50}
         if summary.source_id == LIKED_ID:
@@ -157,15 +214,21 @@ class SpotifySource:
     async def fetch_cover(self, summary: SourcePlaylistSummary) -> tuple[bytes, str] | None:
         if summary.source_id == LIKED_ID:
             return None
+        url: str | None = None
         try:
             data = await self._get(f"/playlists/{summary.source_id}/images")
+            images: list[dict[str, Any]] = data if isinstance(data, list) else data.get("items", [])
+            if images:
+                url = max(images, key=lambda i: (i.get("width") or 0) * (i.get("height") or 0))[
+                    "url"
+                ]
         except PlaylistUnavailable:
+            pass
+        # A playlist found by link may only have the cover its page or lookup gave us.
+        url = url or summary.image_url
+        if not url:
             return None
-        images: list[dict[str, Any]] = data if isinstance(data, list) else data.get("items", [])
-        if not images:
-            return None
-        best = max(images, key=lambda i: (i.get("width") or 0) * (i.get("height") or 0))
-        resp = await request(self._http, "GET", best["url"])
+        resp = await request(self._http, "GET", url)
         if resp.status_code != 200:
             log.warning("Could not download cover for %s: %s", summary.name, resp.status_code)
             return None

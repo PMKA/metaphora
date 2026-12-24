@@ -839,3 +839,7 @@ hr.rule { border: 0; border-top: 1px solid var(--rule); margin: 36px 0; }
 .auto-status-grid > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .auto-waiting { font-size: var(--f-sm); }
 .auto-followed { display: flex; flex-direction: column; gap: 6px; }
+
+.add-link { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 8px; }
+.add-link .filter { flex: 1; min-width: 0; margin: 0; }
+.add-link [role="alert"] { flex-basis: 100%; color: var(--bad, #e5484d); }

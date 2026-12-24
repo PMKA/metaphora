@@ -84,6 +84,8 @@ from metaphora.db.tables import (
 from metaphora.security import totp_uri
 from metaphora.services import Services
 from metaphora.sources.spotify import NotConnected, SpotifySource
+from metaphora.sources.spotify.link import InvalidPlaylistLink
+from metaphora.sources.spotify.source import PlaylistUnavailable
 
 log = logging.getLogger(__name__)
 # More tracks than this are queued in the background and the POST answers at once.
@@ -233,6 +235,7 @@ def _playlist_out(p: Playlist) -> S.PlaylistOut:
         synced_at=p.last_synced_at,
         target_id=p.target_id,
         auto_followed=bool(p.auto_followed),
+        manual=bool(p.manual),
     )
 
 
@@ -256,6 +259,30 @@ async def refresh_playlists(svc: Svc) -> list[S.PlaylistOut]:
     except NotConnected as exc:
         raise HTTPException(400, str(exc)) from exc
     return await playlists(svc)
+
+
+@router.post("/playlists/add", response_model=S.PlaylistOut)
+async def add_playlist(body: S.PlaylistAdd, svc: Svc) -> S.PlaylistOut:
+    """Add a Spotify playlist from a pasted link (also ones the account does not follow)."""
+    if svc.engine is None:
+        raise HTTPException(400, "Connect a source and a target first.")
+    try:
+        summary = await svc.engine.add_playlist(body.link)
+    except InvalidPlaylistLink as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except NotImplementedError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except NotConnected as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except PlaylistUnavailable as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except HttpError as exc:
+        log.warning("Adding a playlist by link failed: %s", exc)
+        raise HTTPException(502, "Spotify could not be reached. Try again in a moment.") from exc
+    async with svc.db.session() as s:
+        row = await s.get(Playlist, summary.source_id)
+    assert row is not None
+    return _playlist_out(row)
 
 
 @router.patch("/playlists/{playlist_id}", response_model=S.PlaylistOut)

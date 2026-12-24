@@ -50,6 +50,7 @@ export type Playlist = {
   synced_at: string | null;
   target_id: string | null;
   auto_followed?: boolean;
+  manual?: boolean;
 };
 
 export type Candidate = { id: string; label: string; score: number; duration: number | null };
@@ -690,6 +691,7 @@ export const api = {
   status: () => call<Status>("GET", "/status"),
   playlists: () => call<Playlist[]>("GET", "/playlists"),
   refreshPlaylists: () => call<Playlist[]>("POST", "/playlists/refresh"),
+  addPlaylist: (link: string) => call<Playlist>("POST", "/playlists/add", { link }),
   setEnabled: (id: string, enabled: boolean) => call<Playlist>("PATCH", `/playlists/${encodeURIComponent(id)}`, { enabled }),
   tracks: (id: string) => call<Track[]>("GET", `/playlists/${encodeURIComponent(id)}/tracks`),
   missing: () => call<Track[]>("GET", "/missing"),

@@ -238,10 +238,43 @@ class SyncEngine:
                 row.present = True
                 if row.status != "synced" or row.total == 0:
                     row.total = p.track_count
+            extra: list[SourcePlaylistSummary] = []
             for sid, row in rows.items():
-                if sid not in seen:
+                if sid in seen:
+                    continue
+                if row.manual:
+                    # Added by link: the account's list never mentions it, so it stays.
+                    extra.append(self._summary_from_row(row))
+                else:
                     row.present = False
-        return summaries
+        return [*summaries, *extra]
+
+    async def add_playlist(self, ref: str) -> SourcePlaylistSummary:
+        """Add (or refresh) one playlist from a pasted link and keep it across syncs.
+
+        The same Spotify playlist id is never stored twice: pasting one that is already
+        known updates its details and turns it back on. Nothing is read from or written to
+        the target here; the playlist is synced like any other.
+        """
+        lookup = getattr(self.source, "lookup_playlist", None)
+        if lookup is None:
+            raise NotImplementedError(f"{self.source.name} cannot add a playlist by link.")
+        summary: SourcePlaylistSummary = await lookup(ref)
+        async with self.db.session() as s:
+            row = await s.get(Playlist, summary.source_id)
+            if row is None:
+                row = Playlist(source_id=summary.source_id, status="new")
+                s.add(row)
+            row.name, row.description, row.owner = summary.name, summary.description, summary.owner
+            row.owned_by_user, row.url, row.image_url = (
+                summary.owned_by_user,
+                summary.url,
+                summary.image_url,
+            )
+            row.manual = row.enabled = row.present = True
+            if row.status != "synced" or row.total == 0:
+                row.total = summary.track_count
+        return summary
 
     @staticmethod
     def _summary_from_row(row: Playlist) -> SourcePlaylistSummary:
