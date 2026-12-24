@@ -6,6 +6,7 @@ import asyncio
 import gc
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ import pytest
 import respx
 from sqlalchemy import select
 
+from metaphora.acquire.albums import AlbumSelection
 from metaphora.acquire.download import Downloader
 from metaphora.acquire.tags import read_tags
 from metaphora.acquire.tidal import (
@@ -333,6 +335,161 @@ async def test_pick_downloads_and_files_and_a_failure_does_not_stall_it(
         await fetcher.close()
 
 
+async def _set_row(db: Database, tidal_id: str, **values: Any) -> None:
+    async with db.session() as s:
+        row = await s.get(Download, (f"tidal:{tidal_id}", "tidal"))
+        assert row is not None
+        for name, value in values.items():
+            setattr(row, name, value)
+
+
+def _pick_details(row: Download) -> tuple[Any, ...]:
+    return (
+        row.chosen_candidate_id,
+        row.provider_id,
+        row.quality,
+        row.pinned,
+        row.album_group_id,
+        row.album,
+        row.album_artist,
+        row.album_date,
+        row.album_total,
+        row.track_number,
+        row.isrc,
+        row.title,
+        row.artists,
+        row.url,
+    )
+
+
+@pytest.mark.parametrize("status", ["failed", "not_streamable", "cancelled"])
+async def test_retry_requeues_a_pick_as_it_was(db: Database, tmp_path: Path, status: str) -> None:
+    dl, fetcher, _ = await _album_env(db, tmp_path, api=catalog_api())
+    try:
+        setup = await dl.source_quality("tidal")
+        chosen = "max" if setup == "high" else "high"
+        for tidal_id in ("501", "502"):
+            await dl.enqueue_tidal("track", tidal_id, quality=chosen)
+        before = _pick_details((await _rows(db))["tidal:501"])
+        await _set_row(db, "501", status=status, error="broke")
+        assert await dl.enqueue(["tidal:501"], retry=True, retry_source="tidal") == 1
+        row = (await _rows(db))["tidal:501"]
+        assert (row.status, row.error) == ("queued", "")
+        assert _pick_details(row) == before
+        assert row.chosen_candidate_id == "501" and row.quality == chosen
+    finally:
+        await fetcher.close()
+
+
+async def test_retry_keeps_a_version_chosen_in_review(db: Database, tmp_path: Path) -> None:
+    dl, fetcher, _ = await _album_env(db, tmp_path, api=catalog_api())
+    try:
+        await dl.enqueue_tidal("track", "501")
+        await _set_row(db, "501", status="failed", chosen_candidate_id="952", provider_id="952")
+        assert await dl.enqueue(["tidal:501"], retry=True, retry_source="tidal") == 1
+        row = (await _rows(db))["tidal:501"]
+        assert (row.chosen_candidate_id, row.provider_id) == ("952", "952")
+    finally:
+        await fetcher.close()
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "done", "skipped"])
+async def test_active_or_settled_picks_are_not_requeued(
+    db: Database, tmp_path: Path, status: str
+) -> None:
+    dl, fetcher, _ = await _album_env(db, tmp_path, api=catalog_api())
+    try:
+        for tidal_id in ("501", "502"):
+            await dl.enqueue_tidal("track", tidal_id)
+        await _set_row(db, "501", status=status)
+        assert await dl.enqueue(["tidal:501"], retry=True, retry_source="tidal") == 0
+        out = await dl.enqueue_tidal("track", "501")
+        assert out is not None and (out.queued, out.skipped_existing) == (0, 1)
+        rows = await _rows(db)
+        assert rows["tidal:501"].status == status and len(rows) == 2
+    finally:
+        await fetcher.close()
+
+
+async def test_only_a_retry_requeues_a_pick_through_the_normal_queue(
+    db: Database, tmp_path: Path
+) -> None:
+    dl, fetcher, _ = await _album_env(db, tmp_path, api=catalog_api())
+    try:
+        await dl.enqueue_tidal("track", "501")
+        await _set_row(db, "501", status="failed")
+        assert await dl.enqueue(["tidal:501"]) == 0
+        # A playlist song whose track is gone has no details to run from.
+        async with db.session() as s:
+            s.add(Download(source_id="gone", source="tidal", url="u", title="x", status="failed"))
+        assert await dl.enqueue(["gone"], retry=True, retry_source="tidal") == 0
+    finally:
+        await fetcher.close()
+
+
+async def test_retry_after_the_album_was_cancelled_uses_a_live_group(
+    db: Database, tmp_path: Path
+) -> None:
+    """A row left in a cancelled group would be cancelled again by the next throttle."""
+    dl, fetcher, _ = await _album_env(db, tmp_path, api=catalog_api())
+    try:
+        for tidal_id in ("501", "502"):
+            first = await dl.enqueue_tidal("track", tidal_id)
+        assert first is not None and first.group_id is not None
+        await _set_row(db, "501", status="failed")
+        await dl.cancel_album_group(first.group_id)
+        assert await dl.enqueue(["tidal:501", "tidal:502"], retry=True, retry_source="tidal") == 2
+        rows = await _rows(db)
+        group_ids = {r.album_group_id for r in rows.values()}
+        assert len(group_ids) == 1 and first.group_id not in group_ids
+        async with db.session() as s:
+            group = await s.get(AlbumGroup, group_ids.pop())
+        assert group is not None and not group.cancelled
+        assert (group.tidal_album_id, group.title, group.track_total) == ("500", "Celebrity", 3)
+    finally:
+        await fetcher.close()
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+@pytest.mark.parametrize("sibling", ["queued", "running"])
+async def test_search_requeues_a_failed_pick_while_a_sibling_is_active(
+    db: Database, tmp_path: Path, status: str, sibling: str
+) -> None:
+    """Pressing Queue is a clear request, so it also brings back a cancelled track."""
+    dl, fetcher, _ = await _album_env(db, tmp_path, api=catalog_api())
+    try:
+        for tidal_id in ("501", "502"):
+            await dl.enqueue_tidal("track", tidal_id, quality="high")
+        await _set_row(db, "501", status=status, error="broke")
+        await _set_row(db, "502", status=sibling)
+        out = await dl.enqueue_tidal("track", "501", quality="max")
+        assert out is not None and (out.queued, out.skipped_existing) == (1, 0)
+        rows = await _rows(db)
+        assert (rows["tidal:501"].status, rows["tidal:501"].quality) == ("queued", "max")
+        assert rows["tidal:501"].album_group_id == rows["tidal:502"].album_group_id
+        assert rows["tidal:502"].status == sibling
+    finally:
+        await fetcher.close()
+
+
+@pytest.mark.parametrize("auto", [False, True])
+async def test_album_fill_leaves_cancelled_tracks_of_a_live_group_alone(
+    db: Database, tmp_path: Path, auto: bool
+) -> None:
+    api = catalog_api()
+    dl, fetcher, _ = await _album_env(db, tmp_path, api=api)
+    try:
+        await dl.enqueue_tidal("album", "500")
+        await _set_row(db, "501", status="cancelled")
+        only = frozenset({"501", "502"})
+        selection = AlbumSelection(album=api.albums["500"], only=only)
+        (out,) = await dl.enqueue_albums([selection], auto=auto)
+        assert (out.queued, out.skipped_existing) == (0, 2)
+        assert (await _rows(db))["tidal:501"].status == "cancelled"
+    finally:
+        await fetcher.close()
+
+
 # -- the HTTP API ----------------------------------------------------------------------
 
 
@@ -470,6 +627,39 @@ def test_api_queue_respects_a_paused_tidal(tmp_path: Path) -> None:
         assert app.client.get("/api/downloads").json() == []
         # A person's download pause does not stop them searching.
         assert app.search("song").status_code == 200
+
+
+def test_api_failed_pick_can_be_retried_from_downloads_and_search(tmp_path: Path) -> None:
+    with SearchApp(tmp_path, catalog_api()) as app:
+        for tidal_id in ("501", "502"):
+            assert app.queue("track", tidal_id, quality="max").json()["queued"] == 1
+
+        def status() -> str:
+            jobs = {j["id"]: j for j in app.client.get("/api/downloads").json()}
+            return str(jobs["tidal:501"]["status"])
+
+        app.call(partial(_set_row, app.svc.db, "501", status="failed"))
+        retried = app.client.post(
+            "/api/downloads",
+            json={"track_ids": ["tidal:501"], "retry": True, "source": "tidal"},
+            headers=app.headers,
+        )
+        assert retried.status_code == 202 and retried.json()["queued"] == 1
+        assert status() == "queued"
+
+        app.call(partial(_set_row, app.svc.db, "501", status="failed"))
+        again = app.queue("track", "501").json()
+        assert (again["queued"], again["skipped_existing"]) == (1, 0)
+        assert status() == "queued"
+
+
+def test_api_queue_says_when_the_album_is_paused(tmp_path: Path) -> None:
+    with SearchApp(tmp_path, catalog_api()) as app:
+        assert app.queue("track", "501").json()["group_paused"] is False
+        (group,) = app.client.get("/api/downloads/album-groups").json()
+        app.call(app.downloader.pause_album_group, group["id"])
+        body = app.queue("track", "502").json()
+        assert body["queued"] == 1 and body["group_paused"] is True
 
 
 def test_api_search_stays_quiet_while_tidal_is_rate_limited(tmp_path: Path) -> None:

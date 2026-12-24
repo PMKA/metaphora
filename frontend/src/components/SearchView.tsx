@@ -23,6 +23,7 @@ const FALLBACK_QUALITIES: SourceQuality[] = ["high", "max"].map((id) => ({
 const SHORT_LABEL: Record<string, string> = { high: "High · 16-bit", max: "Max · 24-bit" };
 
 const MAX_OFFSET = 1000; // the API refuses to page further
+const ALBUM_PAUSED = "this album is paused in Downloads";
 
 const errorText = (err: unknown) =>
   friendlyError(err instanceof Error ? err.message : String(err));
@@ -35,7 +36,7 @@ function resultText(res: TidalDownloadResult, kind: "track" | "album"): string {
     return `Tidal downloads are paused${until ? ` until ${until}` : ""}. Nothing was queued.`;
   }
   if (kind === "track") {
-    if (res.queued) return "Queued";
+    if (res.queued) return res.group_paused ? `Queued, but ${ALBUM_PAUSED}` : "Queued";
     if (res.skipped_library) return "Already in your library";
     if (res.skipped_no_flac) return "No FLAC on Tidal";
     return "Already in Downloads";
@@ -45,6 +46,7 @@ function resultText(res: TidalDownloadResult, kind: "track" | "album"): string {
     res.skipped_library ? `${res.skipped_library} already in library` : "",
     res.skipped_existing ? `${res.skipped_existing} already in Downloads` : "",
     res.skipped_no_flac ? `${res.skipped_no_flac} without FLAC` : "",
+    res.queued && res.group_paused ? ALBUM_PAUSED : "",
   ];
   return parts.filter(Boolean).join(" · ");
 }

@@ -138,6 +138,8 @@ REFUSED_STATUSES = frozenset(
         "cancelled",
     }
 )
+# Album child jobs that are never queued again: waiting, working or finished.
+SETTLED_STATUSES = ("queued", "running", "done", "skipped")
 PAUSE_MANUAL = "manual"
 PAUSE_RATE_LIMIT = "rate_limit"
 PAUSE_LEGACY = "legacy"
@@ -594,6 +596,10 @@ class Downloader:
                     (await s.scalars(select(Download).where(Download.source_id.in_(chunk)))).all()
                 )
             existing_by_track = _rows_by_track(existing_rows)
+            # Search picks and album child jobs have no Track row; a retry runs them from
+            # the details on the job itself.
+            known = {t.source_id for t in tracks}
+            album_jobs = [i for i in existing_by_track if i not in known] if retry else []
 
             # The library check is one round trip per track; run it concurrently and only
             # for tracks that would actually be queued (never for an active/done row, a
@@ -625,6 +631,8 @@ class Downloader:
                     chunk_added, chunk_queued = await self._write_chunk(
                         tracks,
                         in_library,
+                        album_jobs=album_jobs,
+                        explicit_quality=explicit,
                         sources_to_try=sources_to_try,
                         chosen_quality=chosen_quality,
                         pinned=pinned is not None,
@@ -668,6 +676,8 @@ class Downloader:
         tracks: list[Track],
         in_library: set[str],
         *,
+        album_jobs: list[str],
+        explicit_quality: str | None,
         sources_to_try: list[str],
         chosen_quality: dict[str, str],
         pinned: bool,
@@ -679,9 +689,9 @@ class Downloader:
         """Queue the tracks of one chunk in a single short write transaction."""
         added = 0
         queued: list[str] = []
-        if not tracks:
+        if not tracks and not album_jobs:
             return added, queued
-        chunk_ids = list(dict.fromkeys(t.source_id for t in tracks))
+        chunk_ids = list(dict.fromkeys([*(t.source_id for t in tracks), *album_jobs]))
         async with self.db.session() as s:
             # Re-read here: a worker may have claimed a row while the library checks ran.
             fresh_rows = list(
@@ -760,7 +770,50 @@ class Downloader:
                     added += 1
                     queued.append(t.source_id)
                     break
+            for source_id in album_jobs:
+                if remaining is not None and added >= remaining:
+                    break
+                candidate = self._retry_candidate(
+                    fresh_by_track.get(source_id, []), retry, retry_source
+                )
+                if candidate is None or candidate.album_group_id is None:
+                    continue
+                await self._requeue_album_job(s, candidate, explicit_quality, auto=auto)
+                added += 1
+                queued.append(source_id)
         return added, queued
+
+    async def _requeue_album_job(
+        self, session: Any, row: Download, explicit_quality: str | None, *, auto: bool
+    ) -> None:
+        """Queue a Search pick or album child job again, as the same Tidal track."""
+        # Differs from the job's own id when a person chose another version in review.
+        tidal_id = row.chosen_candidate_id or row.source_id.removeprefix("tidal:")
+        quality = explicit_quality if explicit_quality in TIDAL_QUALITIES else row.quality
+        await self._reset_row(
+            row, track_from_download(row), row.source, quality, pinned=row.pinned, auto=auto
+        )
+        row.chosen_candidate_id = row.provider_id = tidal_id
+        group = await session.get(AlbumGroup, row.album_group_id)
+        if group is None or not group.cancelled:
+            return
+        # A throttled job in a cancelled group is cancelled again, so move to a live one.
+        live = await self._active_album_group(session, group.tidal_album_id)
+        if live is None:
+            now = utcnow()
+            live = AlbumGroup(
+                tidal_album_id=group.tidal_album_id,
+                title=group.title,
+                artist=group.artist,
+                year=group.year,
+                track_total=group.track_total,
+                in_library=group.in_library,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(live)
+            await session.flush()
+        row.album_group_id = live.id
 
     def _retry_candidate(
         self,
@@ -941,11 +994,14 @@ class Downloader:
         *,
         quality: str | None = None,
         auto: bool = False,
+        requeue: bool = False,
     ) -> list[AlbumQueueOutcome]:
         """Queue the missing tracks of each selected release as album child jobs.
 
         Duplicate guard: an album already queued/downloading reuses its group and
         only adds tracks that are not already in the library or in the queue.
+        ``requeue`` also brings back that group's failed and cancelled tracks: right
+        for a person's own pick, wrong for album fill, which would undo a cancel.
         """
         outcomes: list[AlbumQueueOutcome] = []
         if not selections:
@@ -982,16 +1038,16 @@ class Downloader:
                     if same_recording(selection.song, selection.matched, tt):
                         continue
                     child_id = f"tidal:{tt.id}"
-                    if group is not None and await s.scalar(
-                        select(func.count())
-                        .select_from(Download)
-                        .where(
+                    if group is not None:
+                        in_group = select(func.count(Download.source_id)).where(
                             Download.album_group_id == group.id,
                             Download.source_id == child_id,
                         )
-                    ):
-                        out.skipped_existing += 1
-                        continue
+                        if requeue:
+                            in_group = in_group.where(Download.status.in_(SETTLED_STATUSES))
+                        if await s.scalar(in_group):
+                            out.skipped_existing += 1
+                            continue
                     if self.library_has is not None:
                         try:
                             if await self.library_has(
@@ -1002,12 +1058,7 @@ class Downloader:
                         except Exception:
                             log.warning("Library check failed for album track %s", tt.title)
                     existing = await s.get(Download, (child_id, "tidal"))
-                    if existing is not None and existing.status in (
-                        "queued",
-                        "running",
-                        "done",
-                        "skipped",
-                    ):
+                    if existing is not None and existing.status in SETTLED_STATUSES:
                         out.skipped_existing += 1
                         continue
                     duplicate = await s.scalar(
@@ -1126,7 +1177,7 @@ class Downloader:
                 album = replace(album, tracks=(*album.tracks, track))
         only = frozenset(t.id for t in picked if t.flac)
         outcomes = await self.enqueue_albums(
-            [AlbumSelection(album=album, only=only)], quality=quality
+            [AlbumSelection(album=album, only=only)], quality=quality, requeue=True
         )
         if not outcomes:
             return None

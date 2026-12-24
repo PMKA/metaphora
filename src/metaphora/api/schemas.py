@@ -400,6 +400,7 @@ class TidalDownloadOut(BaseModel):
     skipped_existing: int = 0
     skipped_library: int = 0
     skipped_no_flac: int = 0
+    group_paused: bool = False  # the album is paused in Downloads, so its jobs wait
     reason: str = ""  # "paused" when Tidal is paused and nothing was queued
     paused_until: datetime | None = None
 

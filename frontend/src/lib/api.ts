@@ -342,6 +342,7 @@ export type TidalDownloadResult = {
   skipped_existing: number;
   skipped_library: number;
   skipped_no_flac: number;
+  group_paused: boolean;
   reason: string;
   paused_until: string | null;
 };

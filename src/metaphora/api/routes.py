@@ -1201,6 +1201,7 @@ async def download_from_tidal(body: S.TidalDownloadIn, svc: Svc) -> S.TidalDownl
         skipped_existing=out.skipped_existing,
         skipped_library=out.skipped_library,
         skipped_no_flac=out.skipped_no_flac,
+        group_paused=out.group_paused,
     )
 
 
