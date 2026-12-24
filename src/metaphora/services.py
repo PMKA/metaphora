@@ -50,12 +50,16 @@ def _same_recording(song: dict[str, Any], tags: FileTags, keys: frozenset[str]) 
     Titles keep version words (live, remix...), so a live cut or a cover by someone
     else never claims the studio recording.
     """
-    if tags.isrc and tags.isrc.strip().upper() in _song_isrcs(song):
-        return True
+    wanted = (tags.isrc or "").strip().upper()
+    have = _song_isrcs(song)
+    if wanted and have:
+        # Both sides name a recording: a different ISRC is a different recording
+        # (a remaster or re-recording), whatever the titles say.
+        return wanted in have
     return (
-        clean_title(song.get("title", "")) == clean_title(tags.title)
-        and bool(artist_keys([song.get("artist", "")]) & keys)
-        and clean_title(song.get("album", "")) == clean_title(tags.album)
+        clean_title(song.get("title") or "") == clean_title(tags.title)
+        and bool(artist_keys([song.get("artist") or ""]) & keys)
+        and clean_title(song.get("album") or "") == clean_title(tags.album)
     )
 
 
@@ -316,16 +320,30 @@ class Services:
         nd = self._navidrome_client()
         if nd is None:
             return False
-        try:
-            body = await nd.call("search3", {"query": title, "albumCount": 25, "songCount": 0})
-        except Exception:
-            return False
         keys = artist_keys([artist])
-        return any(
-            clean_title(album.get("name", "")) == clean_title(title)
-            and bool(artist_keys([album.get("artist", "")]) & keys)
-            for album in body.get("searchResult3", {}).get("album", [])
-        )
+        for page in range(DEDUP_SEARCH_PAGES):
+            try:
+                body = await nd.call(
+                    "search3",
+                    {
+                        "query": title,
+                        "albumCount": DEDUP_PAGE_SIZE,
+                        "albumOffset": page * DEDUP_PAGE_SIZE,
+                        "songCount": 0,
+                    },
+                )
+            except Exception:
+                return False
+            albums = body.get("searchResult3", {}).get("album", [])
+            if any(
+                clean_title(album.get("name") or "") == clean_title(title)
+                and bool(artist_keys([album.get("artist") or ""]) & keys)
+                for album in albums
+            ):
+                return True
+            if not albums:
+                break
+        return False
 
     def _navidrome_client(self) -> SubsonicClient | None:
         s = self.settings
@@ -361,7 +379,7 @@ class Services:
                 songs = body.get("searchResult3", {}).get("song", [])
                 if any(_same_recording(song, tags, keys) for song in songs):
                     return True
-                if len(songs) < DEDUP_PAGE_SIZE:
+                if not songs:
                     break
             return False
 

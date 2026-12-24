@@ -280,6 +280,51 @@ async def test_match_beyond_the_first_page_of_search_results(tmp_path: Path) -> 
     assert route.call_count == 2
 
 
+@respx.mock
+async def test_conflicting_isrc_is_a_different_recording(tmp_path: Path) -> None:
+    """Same title, artist and album but another ISRC (a remaster): not the library copy."""
+    song = {**LIB_SONG, "isrc": ["USFAKE0000002"]}
+    respx.post(f"{ND}/rest/search3").mock(return_value=_nd_songs(song))
+    tt = replace(
+        tidal_track("1", title="Fake Song", artists=("Fake Artist",), album="Fake Album"),
+        isrc="USFAKE0000001",
+    )
+    assert not await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+
+
+@respx.mock
+async def test_legacy_string_isrc_and_null_fields(tmp_path: Path) -> None:
+    broken = {"id": "x", "title": None, "artist": None, "album": None}
+    song = {**LIB_SONG, "album": "Elsewhere", "isrc": "usfake0000001"}
+    respx.post(f"{ND}/rest/search3").mock(return_value=_nd_songs(broken, song))
+    tt = replace(
+        tidal_track("1", title="Fake Song", artists=("Fake Artist",)), isrc="USFAKE0000001"
+    )
+    assert await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+
+
+@respx.mock
+async def test_album_found_beyond_the_first_page(tmp_path: Path) -> None:
+    svc = Services(
+        make_settings(tmp_path, navidrome_url=ND, navidrome_user="u", navidrome_password="p")
+    )
+    svc.http = new_client()
+    filler = [{"id": str(i), "name": f"Other {i}", "artist": "Someone"} for i in range(50)]
+    hit = [{"id": "z", "name": "Fake Album", "artist": "Fake Artist"}]
+
+    def page(albums: list[dict[str, str]]) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"subsonic-response": {"status": "ok", "searchResult3": {"album": albums}}},
+        )
+
+    respx.post(f"{ND}/rest/search3").mock(side_effect=[page(filler), page(hit)])
+    try:
+        assert await svc.album_in_library("Fake Album", "Fake Artist")
+    finally:
+        await svc.http.aclose()
+
+
 # -- queueing a pick -------------------------------------------------------------------
 
 
