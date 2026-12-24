@@ -325,6 +325,7 @@ class AlbumQueueOutcome:
     queued: int = 0
     skipped_existing: int = 0
     skipped_library: int = 0
+    skipped_no_flac: int = 0  # picks Tidal only offers in a lossy or Atmos format
     group_id: int | None = None
     existing_group: bool = False
     group_paused: bool = False
@@ -337,6 +338,8 @@ class AlbumSelection:
     album: TidalAlbum
     song: Track | None = None
     matched: TidalTrack | None = None
+    # Queue only these Tidal track ids (None: every missing track on the release).
+    only: frozenset[str] | None = None
 
 
 def exclude_for(selection: AlbumSelection) -> tuple[set[str], set[str]]:

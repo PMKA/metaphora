@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from metaphora.acquire.tags import write_full_tags
-from metaphora.acquire.tidal import TidalAlbum, TidalTrack
+from metaphora.acquire.tidal import TidalAlbum, TidalCatalog, TidalTrack
 from metaphora.config import Settings
 from metaphora.db.engine import Database
 from metaphora.db.tables import Download, Track
@@ -128,6 +128,11 @@ class FakeApi:
             if key.casefold() in query.casefold():
                 return list(tracks)[:limit]
         return list(self.default_search)[:limit]
+
+    async def search_catalog(self, query: str, *, limit: int = 25, offset: int = 0) -> TidalCatalog:
+        self.calls.append(f"catalog:{query}:{offset}")
+        tracks, albums = self.default_search, list(self.albums.values())
+        return TidalCatalog(tuple(tracks), tuple(albums), len(tracks), len(albums))
 
     async def track(self, track_id: str) -> TidalTrack | None:
         self.calls.append(f"track:{track_id}")

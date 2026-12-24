@@ -28,6 +28,7 @@ from metaphora.core.sync import AlreadyRunning, SyncEngine
 from metaphora.db.engine import Database, DbKeyValueStore, migrate
 from metaphora.db.tables import Playlist, PlaylistTrack, Run, Track, utcnow
 from metaphora.security import SecretBox, resolve_secret_key
+from metaphora.targets.navidrome.client import SubsonicClient
 
 log = logging.getLogger(__name__)
 
@@ -284,18 +285,37 @@ class Services:
 
         return check
 
-    def _navidrome_dedup(self) -> Callable[[FileTags], Awaitable[bool]] | None:
-        """Check the Navidrome library before filing: ISRC first, then title+artist+album."""
+    async def album_in_library(self, title: str, artist: str) -> bool:
+        """True when Navidrome has an album by this name and artist (maybe incomplete)."""
+        nd = self._navidrome_client()
+        if nd is None:
+            return False
+        try:
+            body = await nd.call("search3", {"query": title, "albumCount": 25, "songCount": 0})
+        except Exception:
+            return False
+        keys = artist_keys([artist])
+        return any(
+            clean_title(album.get("name", "")) == clean_title(title)
+            and bool(artist_keys([album.get("artist", "")]) & keys)
+            for album in body.get("searchResult3", {}).get("album", [])
+        )
+
+    def _navidrome_client(self) -> SubsonicClient | None:
         s = self.settings
         if not (
             s.import_nd_dedup and s.navidrome_url and s.navidrome_user and s.navidrome_password
         ):
             return None
-        from metaphora.targets.navidrome.client import SubsonicClient
-
-        nd = SubsonicClient(
+        return SubsonicClient(
             self.http, s.navidrome_url, s.navidrome_user, s.navidrome_password.get_secret_value()
         )
+
+    def _navidrome_dedup(self) -> Callable[[FileTags], Awaitable[bool]] | None:
+        """Check the Navidrome library before filing: ISRC first, then title+artist+album."""
+        nd = self._navidrome_client()
+        if nd is None:
+            return None
 
         async def dedup(tags: FileTags) -> bool:
             try:

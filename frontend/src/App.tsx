@@ -10,10 +10,11 @@ import { SetupView } from "./components/SetupView";
 import { AccountView } from "./components/AccountView";
 import { DownloadsView } from "./components/DownloadsView";
 import { MatchesView } from "./components/MatchesView";
+import { SearchView } from "./components/SearchView";
 import { LoginView, SetupWizard, TotpChallenge } from "./components/AuthView";
 
-type Tab = "playlists" | "missing" | "matches" | "downloads" | "imports" | "runs" | "setup" | "account";
-const TABS: Tab[] = ["playlists", "missing", "matches", "downloads", "imports", "runs", "setup", "account"];
+type Tab = "playlists" | "search" | "missing" | "matches" | "downloads" | "imports" | "runs" | "setup" | "account";
+const TABS: Tab[] = ["playlists", "search", "missing", "matches", "downloads", "imports", "runs", "setup", "account"];
 const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 function readNotice(): { kind: "ok" | "bad"; text: string } | null {
@@ -119,6 +120,7 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
 
   const tabs: [Tab, string, number | null][] = [
     ["playlists", "Playlists", null],
+    ["search", "Search", null],
     ["missing", "Missing", missingCount],
     ["matches", "Matches", null],
     ["downloads", "Downloads", downloadCount || null],
@@ -173,6 +175,7 @@ function MainApp({ username, onLoggedOut }: { username: string; onLoggedOut: () 
       {tab === "playlists" && (
         <PlaylistsView syncing={!!s?.sync.running} ready={ready} onSync={status.reload} />
       )}
+      {tab === "search" && <SearchView />}
       {tab === "missing" && <MissingView lidarr={!!s?.lidarr_enabled} />}
       {tab === "matches" && <MatchesView />}
       {tab === "downloads" && <DownloadsView />}

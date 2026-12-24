@@ -347,6 +347,12 @@ class TidalTrack:
     stream_ready: bool | None = None
     allow_streaming: bool | None = None
     album_id: str = ""
+    hires: bool = False
+
+    @property
+    def flac(self) -> bool:
+        """False when Tidal only offers this track in a lossy or Atmos-only format."""
+        return not self.atmos_only and self.audio_quality.upper() not in ("LOW", "HIGH")
 
     @property
     def streamable(self) -> bool:
@@ -407,6 +413,12 @@ def _audio_quality(data: dict[str, Any]) -> str:
     return quality
 
 
+def _is_hires(data: dict[str, Any]) -> bool:
+    meta = data.get("mediaMetadata")
+    tags = meta.get("tags") if isinstance(meta, dict) else None
+    return "HIRES_LOSSLESS" in tags if isinstance(tags, list) else False
+
+
 def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
     """Map a Tidal v1 track object (search item or track detail) to TidalTrack."""
     title = str(data.get("title") or "")
@@ -455,6 +467,7 @@ def _track_from_v1(data: dict[str, Any]) -> TidalTrack:
             data.get("allowStreaming") if isinstance(data.get("allowStreaming"), bool) else None
         ),
         album_id=str(album_data.get("id") or "") if album_data.get("id") is not None else "",
+        hires=_is_hires(data),
     )
 
 
@@ -471,6 +484,52 @@ class TidalAlbum:
     cover_id: str | None = None
     tracks: tuple[TidalTrack, ...] = ()
     disc_total: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class TidalCatalog:
+    """One page of catalog search results; the totals cover every page."""
+
+    tracks: tuple[TidalTrack, ...] = ()
+    albums: tuple[TidalAlbum, ...] = ()
+    tracks_total: int = 0
+    albums_total: int = 0
+
+
+_TIDAL_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.|listen\.)?tidal\.com/(?P<path>[^?#\s]+)", re.IGNORECASE
+)
+
+
+def cover_url(cover_id: str | None, size: int) -> str | None:
+    return COVER_URL.format(cover=cover_id.replace("-", "/"), size=size) if cover_id else None
+
+
+def is_tidal_link(text: str) -> bool:
+    return _TIDAL_LINK_RE.match(text.strip()) is not None
+
+
+def parse_tidal_link(text: str) -> tuple[Literal["track", "album"], str] | None:
+    """The track or album a pasted Tidal link points at (None for anything else)."""
+    link = _TIDAL_LINK_RE.match(text.strip())
+    if link is None:
+        return None
+    path = link["path"]
+    # /album/1/track/2 is a link to the track, so look for a track first.
+    if found := re.search(r"(?:^|/)track/(\d+)(?:/|$)", path):
+        return "track", found[1]
+    if found := re.search(r"(?:^|/)album/(\d+)(?:/|$)", path):
+        return "album", found[1]
+    return None
+
+
+def _search_block(data: dict[str, Any], name: str) -> tuple[list[dict[str, Any]], int]:
+    block = data.get(name)
+    if not isinstance(block, dict) or not isinstance(block.get("items"), list):
+        return [], 0
+    items = [item for item in block["items"] if isinstance(item, dict) and item.get("id")]
+    total = block.get("totalNumberOfItems")
+    return items, total if isinstance(total, int) else len(items)
 
 
 def _album_item_track(raw: Any) -> dict[str, Any] | None:
@@ -538,6 +597,7 @@ def _album_from_v1(
                 stream_ready=parsed.stream_ready,
                 allow_streaming=parsed.allow_streaming,
                 album_id=str(data.get("id") or ""),
+                hires=parsed.hires,
             )
         )
     # numberOfTracks / numberOfVolumes describe the main edition and can under-count
@@ -748,6 +808,28 @@ class TidalApi:
             return []
         tracks = [_track_from_v1(item) for item in items if isinstance(item, dict)]
         return [t for t in tracks if t.id][:limit]
+
+    async def search_catalog(self, query: str, *, limit: int = 25, offset: int = 0) -> TidalCatalog:
+        """Free-text search for the Search tab: one request, tracks and albums."""
+        _, country = await self._token_and_country()
+        data = await self._get_json(
+            f"{API_V1}/search",
+            {
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+                "types": "TRACKS,ALBUMS",
+                "countryCode": country,
+            },
+        )
+        tracks, tracks_total = _search_block(data, "tracks")
+        albums, albums_total = _search_block(data, "albums")
+        return TidalCatalog(
+            tracks=tuple(_track_from_v1(item) for item in tracks),
+            albums=tuple(_album_from_v1(item) for item in albums),
+            tracks_total=tracks_total,
+            albums_total=albums_total,
+        )
 
     async def album(self, album_id: str) -> TidalAlbum | None:
         """Load a release with its track list (album, EP or single).

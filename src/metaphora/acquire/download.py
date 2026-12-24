@@ -20,7 +20,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -977,6 +977,8 @@ class Downloader:
                 for tt in album.tracks:
                     if not tt.id or tt.atmos_only:
                         continue
+                    if selection.only is not None and tt.id not in selection.only:
+                        continue
                     if same_recording(selection.song, selection.matched, tt):
                         continue
                     child_id = f"tidal:{tt.id}"
@@ -1091,6 +1093,48 @@ class Downloader:
         if woke:
             self.wake()
         return outcomes
+
+    async def enqueue_tidal(
+        self, kind: str, tidal_id: str, *, quality: str | None = None
+    ) -> AlbumQueueOutcome | None:
+        """Queue a track or album picked in Search; None when Tidal no longer has it.
+
+        A single track is queued as a one-track pick from its release, so it gets the
+        same tags, duplicate guard, group and controls as any other album track.
+        """
+        if self.tidal is None:
+            raise ValueError("Tidal is not configured")
+        if kind == "album":
+            album = await self.tidal.album(tidal_id)
+            if album is None or not album.tracks:
+                return None
+            picked = album.tracks
+        else:
+            track = await self.tidal.track(tidal_id)
+            if track is None:
+                return None
+            picked = (track,)
+            album = await self.tidal.album(track.album_id) if track.album_id else None
+            if album is None:
+                album = TidalAlbum(
+                    id=track.album_id or f"track-{track.id}",
+                    title=track.album or track.title,
+                    artist=track.album_artist or track.artist,
+                    tracks=picked,
+                )
+            elif all(t.id != track.id for t in album.tracks):
+                album = replace(album, tracks=(*album.tracks, track))
+        only = frozenset(t.id for t in picked if t.flac)
+        outcomes = await self.enqueue_albums(
+            [AlbumSelection(album=album, only=only)], quality=quality
+        )
+        if not outcomes:
+            return None
+        out = outcomes[0]
+        out.skipped_no_flac = len(picked) - len(only)
+        if kind == "track":
+            out.title, out.artist = picked[0].title, picked[0].artist
+        return out
 
     async def album_groups(self) -> list[AlbumGroup]:
         async with self.db.session() as s:
