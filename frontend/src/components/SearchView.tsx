@@ -12,10 +12,15 @@ import { clockTime, duration, friendlyError } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
 import { State } from "./State";
 
-const FALLBACK_QUALITIES: SourceQuality[] = [
-  { id: "high", label: "High (16-bit)", note: "", available: null },
-  { id: "max", label: "Max (up to 24-bit)", note: "", available: null },
-];
+const FALLBACK_QUALITIES: SourceQuality[] = ["high", "max"].map((id) => ({
+  id,
+  label: id,
+  note: "",
+  available: null,
+}));
+
+// The Setup labels are full sentences, too long for a row.
+const SHORT_LABEL: Record<string, string> = { high: "High · 16-bit", max: "Max · 24-bit" };
 
 const MAX_OFFSET = 1000; // the API refuses to page further
 
@@ -90,8 +95,8 @@ function QueueControl({
         onChange={(e) => setPicked(e.target.value)}
       >
         {qualities.map((q) => (
-          <option key={q.id} value={q.id} disabled={q.available === false} title={q.note}>
-            {q.label}
+          <option key={q.id} value={q.id} disabled={q.available === false} title={q.label}>
+            {SHORT_LABEL[q.id] ?? q.label}
           </option>
         ))}
       </select>
