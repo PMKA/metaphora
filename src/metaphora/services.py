@@ -7,6 +7,7 @@ import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from typing import Any
 
 import httpx
 from sqlalchemy import func, select
@@ -31,6 +32,31 @@ from metaphora.security import SecretBox, resolve_secret_key
 from metaphora.targets.navidrome.client import SubsonicClient
 
 log = logging.getLogger(__name__)
+
+DEDUP_PAGE_SIZE = 50
+DEDUP_SEARCH_PAGES = 3
+
+
+def _song_isrcs(song: dict[str, Any]) -> set[str]:
+    """Navidrome sends `isrc` as a list (OpenSubsonic); older servers send a string."""
+    raw = song.get("isrc")
+    items = raw if isinstance(raw, list) else [raw]
+    return {str(i).strip().upper() for i in items if i}
+
+
+def _same_recording(song: dict[str, Any], tags: FileTags, keys: frozenset[str]) -> bool:
+    """A library song is this recording: same ISRC, or same title, artist and album.
+
+    Titles keep version words (live, remix...), so a live cut or a cover by someone
+    else never claims the studio recording.
+    """
+    if tags.isrc and tags.isrc.strip().upper() in _song_isrcs(song):
+        return True
+    return (
+        clean_title(song.get("title", "")) == clean_title(tags.title)
+        and bool(artist_keys([song.get("artist", "")]) & keys)
+        and clean_title(song.get("album", "")) == clean_title(tags.album)
+    )
 
 
 class Services:
@@ -318,24 +344,25 @@ class Services:
             return None
 
         async def dedup(tags: FileTags) -> bool:
-            try:
-                body = await nd.call(
-                    "search3", {"query": tags.title, "songCount": 25, "songOffset": 0}
-                )
-            except Exception:
-                log.warning("Navidrome dedup check failed; filing %s anyway", tags.title)
-                return False
             keys = artist_keys([tags.artist, tags.album_artist])
-            album = tags.album.casefold()
-            for song in body.get("searchResult3", {}).get("song", []):
-                if tags.isrc and song.get("isrc") == tags.isrc:
+            for page in range(DEDUP_SEARCH_PAGES):
+                try:
+                    body = await nd.call(
+                        "search3",
+                        {
+                            "query": tags.title,
+                            "songCount": DEDUP_PAGE_SIZE,
+                            "songOffset": page * DEDUP_PAGE_SIZE,
+                        },
+                    )
+                except Exception:
+                    log.warning("Navidrome dedup check failed; filing %s anyway", tags.title)
+                    return False
+                songs = body.get("searchResult3", {}).get("song", [])
+                if any(_same_recording(song, tags, keys) for song in songs):
                     return True
-                if (
-                    clean_title(song.get("title", "")) == clean_title(tags.title)
-                    and artist_keys(song.get("artist", "")) & keys
-                    and song.get("album", "").casefold() == album
-                ):
-                    return True
+                if len(songs) < DEDUP_PAGE_SIZE:
+                    break
             return False
 
         return dedup

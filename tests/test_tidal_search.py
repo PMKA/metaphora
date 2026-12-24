@@ -185,6 +185,101 @@ async def test_album_in_library_needs_the_same_title_and_artist(tmp_path: Path) 
         await svc.http.aclose()
 
 
+def _nd_songs(*songs: dict[str, Any]) -> httpx.Response:
+    return httpx.Response(
+        200, json={"subsonic-response": {"status": "ok", "searchResult3": {"song": list(songs)}}}
+    )
+
+
+async def _presence(tmp_path: Path, tt: Any, album: str, artist: str) -> bool:
+    svc = Services(
+        make_settings(tmp_path, navidrome_url=ND, navidrome_user="u", navidrome_password="p")
+    )
+    svc.http = new_client()
+    try:
+        return await svc.album_presence_check()(tt, album, artist)
+    finally:
+        await svc.http.aclose()
+
+
+LIB_SONG = {
+    "id": "s1",
+    "title": "Fake Song",
+    "artist": "Fake Artist",
+    "album": "Fake Album",
+    "isrc": [],
+}
+
+
+@respx.mock
+async def test_library_only_track_is_marked_by_title_artist_album(tmp_path: Path) -> None:
+    """No downloads row and no ISRC on either side: the Navidrome copy still counts."""
+    respx.post(f"{ND}/rest/search3").mock(return_value=_nd_songs(LIB_SONG))
+    tt = tidal_track("1", title="Fake Song", artists=("Fake Artist",), album="Fake Album")
+    assert await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+
+
+@respx.mock
+async def test_isrc_match_handles_navidrome_isrc_list(tmp_path: Path) -> None:
+    """Navidrome (OpenSubsonic) sends isrc as a list; it must match even when the album differs."""
+    song = {**LIB_SONG, "album": "Some Compilation", "isrc": ["usfake0000001"]}
+    respx.post(f"{ND}/rest/search3").mock(return_value=_nd_songs(song))
+    tt = tidal_track("1", title="Fake Song", artists=("Fake Artist",), album="Fake Album")
+    tt = replace(tt, isrc="USFAKE0000001")
+    assert await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+
+
+@respx.mock
+async def test_other_isrc_is_not_a_match(tmp_path: Path) -> None:
+    song = {**LIB_SONG, "title": "Other Song", "isrc": ["USFAKE0000002"]}
+    respx.post(f"{ND}/rest/search3").mock(return_value=_nd_songs(song))
+    tt = replace(
+        tidal_track("1", title="Fake Song", artists=("Fake Artist",)), isrc="USFAKE0000001"
+    )
+    assert not await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+
+
+@respx.mock
+async def test_artist_is_compared_as_a_name_not_letter_by_letter(tmp_path: Path) -> None:
+    """A different artist sharing letters (or a cover) never claims the library copy."""
+    cover = {**LIB_SONG, "artist": "Frat Keasite"}
+    respx.post(f"{ND}/rest/search3").mock(return_value=_nd_songs(cover))
+    tt = tidal_track("1", title="Fake Song", artists=("Fake Artist",), album="Fake Album")
+    assert not await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+
+
+@respx.mock
+async def test_version_and_other_album_are_not_a_match(tmp_path: Path) -> None:
+    live = {**LIB_SONG, "title": "Fake Song (Live)"}
+    other = {**LIB_SONG, "album": "Fake Album Live In Town"}
+    respx.post(f"{ND}/rest/search3").mock(return_value=_nd_songs(live, other))
+    tt = tidal_track("1", title="Fake Song", artists=("Fake Artist",), album="Fake Album")
+    assert not await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+
+
+@respx.mock
+async def test_remaster_tag_and_edition_spelling_still_match(tmp_path: Path) -> None:
+    song = {**LIB_SONG, "title": "Fake Song - 2009 Remaster", "album": "Fake Album (Remastered)"}
+    respx.post(f"{ND}/rest/search3").mock(return_value=_nd_songs(song))
+    tt = tidal_track("1", title="Fake Song", artists=("Fake Artist",), album="Fake Album")
+    assert await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+
+
+@respx.mock
+async def test_match_beyond_the_first_page_of_search_results(tmp_path: Path) -> None:
+    """A popular title floods the first search page; the real copy is on a later one."""
+    filler = [
+        {**LIB_SONG, "id": str(i), "artist": f"Someone {i}", "album": f"Album {i}"}
+        for i in range(50)
+    ]
+    route = respx.post(f"{ND}/rest/search3").mock(
+        side_effect=[_nd_songs(*filler), _nd_songs(LIB_SONG)]
+    )
+    tt = tidal_track("1", title="Fake Song", artists=("Fake Artist",), album="Fake Album")
+    assert await _presence(tmp_path, tt, "Fake Album", "Fake Artist")
+    assert route.call_count == 2
+
+
 # -- queueing a pick -------------------------------------------------------------------
 
 
