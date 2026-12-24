@@ -297,6 +297,56 @@ export type SpotifyStatus = {
   quality?: string;
 };
 
+export type SearchTrack = {
+  tidal_id: string;
+  title: string;
+  artist: string;
+  album: string;
+  album_id: string;
+  cover_url: string | null;
+  duration_s: number | null;
+  track_number: number | null;
+  disc_number: number | null;
+  flac: boolean;
+  hires: boolean;
+  available: boolean;
+  in_library: boolean;
+  status: string;
+};
+
+export type SearchAlbum = {
+  album_id: string;
+  title: string;
+  artist: string;
+  year: string | null;
+  track_total: number;
+  cover_url: string | null;
+  in_library: boolean;
+};
+
+export type SearchAlbumDetail = SearchAlbum & { tracks: SearchTrack[] };
+
+export type SearchResults = {
+  tracks: SearchTrack[];
+  albums: SearchAlbum[];
+  tracks_total: number;
+  albums_total: number;
+  offset: number;
+  limit: number;
+};
+
+export type TidalDownloadResult = {
+  title: string;
+  artist: string;
+  queued: number;
+  skipped_existing: number;
+  skipped_library: number;
+  skipped_no_flac: number;
+  group_paused: boolean;
+  reason: string;
+  paused_until: string | null;
+};
+
 export type SourceQuality = {
   id: string;
   label: string;
@@ -658,6 +708,12 @@ export const api = {
   spotifyPasteBack: (url: string) => call<void>("POST", "/auth/spotify/complete", { url }),
   spotifyDisconnect: () => call<void>("POST", "/auth/spotify/disconnect"),
   lidarrWant: (artist: string, album: string) => call<{ message: string }>("POST", "/lidarr/want", { artist, album }),
+  searchTidal: (q: string, offset = 0) =>
+    call<SearchResults>("GET", `/search?q=${encodeURIComponent(q)}&offset=${offset}`),
+  searchAlbum: (id: string) =>
+    call<SearchAlbumDetail>("GET", `/search/albums/${encodeURIComponent(id)}`),
+  downloadTidal: (body: { type: "track" | "album"; tidal_id: string; quality?: string }) =>
+    call<TidalDownloadResult>("POST", "/downloads/tidal", body),
   downloads: () => call<DownloadJob[]>("GET", "/downloads"),
   // Big lists are queued in the background (the POST answers at once with a job id);
   // poll it here so callers still get the final counts, with optional progress.

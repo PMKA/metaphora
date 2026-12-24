@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -340,6 +340,69 @@ class AlbumPlanOut(BaseModel):
     est_gb: float = 0.0
     est_minutes: float | None = None
     skipped: int = 0
+
+
+TidalId = Annotated[str, Field(pattern=r"^[0-9]{1,20}$")]
+
+
+class SearchTrackOut(BaseModel):
+    tidal_id: str
+    title: str
+    artist: str = ""
+    album: str = ""
+    album_id: str = ""
+    cover_url: str | None = None
+    duration_s: int | None = None
+    track_number: int | None = None
+    disc_number: int | None = None
+    flac: bool = True
+    hires: bool = False
+    available: bool = True
+    in_library: bool = False
+    status: str = ""  # the download's status when this track was already queued
+
+
+class SearchAlbumOut(BaseModel):
+    album_id: str
+    title: str
+    artist: str = ""
+    year: str | None = None
+    track_total: int = 0
+    cover_url: str | None = None
+    in_library: bool = False
+
+
+class SearchOut(BaseModel):
+    """One page of results; ``limit`` and ``offset`` apply to tracks and albums alike."""
+
+    tracks: list[SearchTrackOut] = []
+    albums: list[SearchAlbumOut] = []
+    tracks_total: int = 0
+    albums_total: int = 0
+    offset: int = 0
+    limit: int = 0
+
+
+class SearchAlbumDetailOut(SearchAlbumOut):
+    tracks: list[SearchTrackOut] = []
+
+
+class TidalDownloadIn(BaseModel):
+    type: Literal["track", "album"]
+    tidal_id: TidalId
+    quality: Literal["high", "max"] | None = None  # None: the quality chosen in Setup
+
+
+class TidalDownloadOut(BaseModel):
+    title: str = ""
+    artist: str = ""
+    queued: int = 0
+    skipped_existing: int = 0
+    skipped_library: int = 0
+    skipped_no_flac: int = 0
+    group_paused: bool = False  # the album is paused in Downloads, so its jobs wait
+    reason: str = ""  # "paused" when Tidal is paused and nothing was queued
+    paused_until: datetime | None = None
 
 
 class DownloadQueueOut(BaseModel):

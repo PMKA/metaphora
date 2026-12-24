@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
-from sqlalchemy import func, select
+from pydantic import StringConstraints
+from sqlalchemy import func, or_, select
 
 from metaphora import __version__
 from metaphora.acquire.albums import (
@@ -22,6 +24,7 @@ from metaphora.acquire.albums import (
 )
 from metaphora.acquire.download import (
     LIBRARY_CHECK_INLINE_MAX,
+    PAUSE_RATE_LIMIT,
     REFUSED_STATUSES,
     Downloader,
     PauseState,
@@ -42,9 +45,17 @@ from metaphora.acquire.sources import (
     spec_for,
 )
 from metaphora.acquire.tidal import (
+    TidalAlbum,
+    TidalCatalog,
     TidalError,
+    TidalFetcher,
     TidalLoginState,
+    TidalRateLimited,
     TidalStatus,
+    TidalTrack,
+    cover_url,
+    is_tidal_link,
+    parse_tidal_link,
 )
 from metaphora.api import schemas as S
 from metaphora.api.session import (
@@ -1012,6 +1023,185 @@ async def _run_enqueue(
         reason=reason,
         paused_until=paused_until,
         paused_sources=paused_sources,
+    )
+
+
+SEARCH_PAGE_SIZE = 20
+# The library marker is a hint: never let a slow library server hold up the results.
+SEARCH_LIBRARY_TIMEOUT_S = 8.0
+
+
+async def _search_tidal(svc: Services) -> TidalFetcher:
+    """The Tidal client, unless Tidal has told us to back off.
+
+    Search shares the download worker's rate-limit pause but never sets one, so
+    typing in the search box cannot stop the queue.
+    """
+    if svc.tidal is None or not svc.tidal.configured():
+        raise HTTPException(400, "Tidal is not configured")
+    pause = await _downloader(svc).pause_state("tidal")
+    if pause is not None and pause.reason == PAUSE_RATE_LIMIT:
+        raise HTTPException(429, "Tidal is rate limiting requests. Try again later.")
+    return svc.tidal
+
+
+@contextlib.contextmanager
+def _tidal_errors() -> Iterator[None]:
+    try:
+        yield
+    except TidalRateLimited as exc:
+        raise HTTPException(
+            429, "Tidal is rate limiting requests. Try again in a few minutes."
+        ) from exc
+    except TidalError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+async def _library_marks[T](
+    items: Sequence[T], in_library: Callable[[T], Awaitable[bool]]
+) -> list[bool]:
+    marks = [False] * len(items)
+    gate = asyncio.Semaphore(6)
+
+    async def check(index: int, item: T) -> None:
+        async with gate:
+            marks[index] = await in_library(item)
+
+    try:
+        async with asyncio.timeout(SEARCH_LIBRARY_TIMEOUT_S):
+            await asyncio.gather(*(check(i, item) for i, item in enumerate(items)))
+    except TimeoutError:
+        log.warning("Library check for search results timed out")
+    return marks
+
+
+async def _search_tracks_out(svc: Services, tracks: Sequence[TidalTrack]) -> list[S.SearchTrackOut]:
+    presence = svc.album_presence_check()
+    marks = await _library_marks(tracks, lambda t: presence(t, t.album, t.album_artist))
+    ids = [t.id for t in tracks]
+    async with svc.db.session() as s:
+        rows = (
+            await s.execute(
+                select(Download.source_id, Download.provider_id, Download.status).where(
+                    Download.source == "tidal",
+                    or_(
+                        Download.source_id.in_([f"tidal:{i}" for i in ids]),
+                        Download.provider_id.in_(ids),
+                    ),
+                )
+            )
+        ).all()
+    status = {provider_id: state for _, provider_id, state in rows if provider_id}
+    status |= {source_id.removeprefix("tidal:"): state for source_id, _, state in rows}
+    return [
+        S.SearchTrackOut(
+            tidal_id=t.id,
+            title=t.title,
+            artist=", ".join(t.artists),
+            album=t.album,
+            album_id=t.album_id,
+            cover_url=cover_url(t.cover_id, 160),
+            duration_s=t.duration_s,
+            track_number=t.track_number,
+            disc_number=t.disc_number,
+            flac=t.flac,
+            hires=t.hires,
+            available=t.streamable,
+            in_library=mark,
+            status=status.get(t.id, ""),
+        )
+        for t, mark in zip(tracks, marks, strict=True)
+    ]
+
+
+async def _search_albums_out(svc: Services, albums: Sequence[TidalAlbum]) -> list[S.SearchAlbumOut]:
+    marks = await _library_marks(albums, lambda a: svc.album_in_library(a.title, a.artist))
+    return [
+        S.SearchAlbumOut(
+            album_id=a.id,
+            title=a.title,
+            artist=a.artist,
+            year=a.year,
+            track_total=a.track_total,
+            cover_url=cover_url(a.cover_id, 160),
+            in_library=mark,
+        )
+        for a, mark in zip(albums, marks, strict=True)
+    ]
+
+
+@router.get("/search", response_model=S.SearchOut)
+async def search_tidal(
+    svc: Svc,
+    q: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300), Query()
+    ],
+    offset: Annotated[int, Query(ge=0, le=1000)] = 0,
+) -> S.SearchOut:
+    """Search the Tidal catalog, or open a pasted Tidal track or album link."""
+    tidal = await _search_tidal(svc)
+    link = parse_tidal_link(q)
+    if link is None and is_tidal_link(q):
+        raise HTTPException(400, "Only Tidal track and album links can be opened here.")
+    with _tidal_errors():
+        if link is None:
+            found = await tidal.api.search_catalog(q, limit=SEARCH_PAGE_SIZE, offset=offset)
+        elif link[0] == "track":
+            track = await tidal.api.track(link[1])
+            found = TidalCatalog(tracks=(track,), tracks_total=1) if track else TidalCatalog()
+        else:
+            album = await tidal.api.album(link[1])
+            found = TidalCatalog(albums=(album,), albums_total=1) if album else TidalCatalog()
+    tracks, albums = await asyncio.gather(
+        _search_tracks_out(svc, found.tracks), _search_albums_out(svc, found.albums)
+    )
+    return S.SearchOut(
+        tracks=tracks,
+        albums=albums,
+        tracks_total=found.tracks_total,
+        albums_total=found.albums_total,
+        offset=offset if link is None else 0,
+        limit=SEARCH_PAGE_SIZE,
+    )
+
+
+@router.get("/search/albums/{album_id}", response_model=S.SearchAlbumDetailOut)
+async def search_album(album_id: S.TidalId, svc: Svc) -> S.SearchAlbumDetailOut:
+    """A Tidal album with its track list."""
+    tidal = await _search_tidal(svc)
+    with _tidal_errors():
+        album = await tidal.api.album(album_id)
+    if album is None:
+        raise HTTPException(404, "Tidal does not have this album")
+    (head,), tracks = await asyncio.gather(
+        _search_albums_out(svc, [album]), _search_tracks_out(svc, album.tracks)
+    )
+    return S.SearchAlbumDetailOut(**head.model_dump(), tracks=tracks)
+
+
+@router.post("/downloads/tidal", status_code=202, response_model=S.TidalDownloadOut)
+async def download_from_tidal(body: S.TidalDownloadIn, svc: Svc) -> S.TidalDownloadOut:
+    """Queue any Tidal track or album, whether or not a playlist contains it."""
+    dl = _downloader(svc)
+    paused_until = await dl.paused_until("tidal")
+    if paused_until is not None:
+        return S.TidalDownloadOut(reason="paused", paused_until=paused_until)
+    await _search_tidal(svc)
+    try:
+        with _tidal_errors():
+            out = await dl.enqueue_tidal(body.type, body.tidal_id, quality=body.quality)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if out is None:
+        raise HTTPException(404, f"Tidal does not have this {body.type}")
+    return S.TidalDownloadOut(
+        title=out.title,
+        artist=out.artist,
+        queued=out.queued,
+        skipped_existing=out.skipped_existing,
+        skipped_library=out.skipped_library,
+        skipped_no_flac=out.skipped_no_flac,
+        group_paused=out.group_paused,
     )
 
 
